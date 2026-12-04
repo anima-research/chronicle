@@ -33,8 +33,17 @@ impl Subscription {
         }
     }
 
+    /// Check if this subscription matches the given branch name.
+    fn matches_branch(&self, branch_name: Option<&str>) -> bool {
+        match (&self.config.filter.branch, branch_name) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
     /// Check if this subscription matches a record.
-    fn matches_record(&self, record: &Record) -> bool {
+    fn matches_record(&self, record: &Record, branch_name: Option<&str>) -> bool {
         if !self.config.filter.include_records {
             return false;
         }
@@ -46,14 +55,21 @@ impl Subscription {
             }
         }
 
-        // TODO: Check branch filter
+        // Check branch filter
+        if !self.matches_branch(branch_name) {
+            return false;
+        }
 
         true
     }
 
     /// Check if this subscription matches a state change.
-    fn matches_state(&self, state_id: &str) -> bool {
+    fn matches_state(&self, state_id: &str, branch_name: Option<&str>) -> bool {
         if !self.config.filter.include_state_changes {
+            return false;
+        }
+
+        if !self.matches_branch(branch_name) {
             return false;
         }
 
@@ -152,10 +168,22 @@ impl SubscriptionManager {
 
     /// Broadcast a new record to matching subscriptions.
     pub fn broadcast_record(&self, record: &Record) {
+        self.broadcast_record_impl(record, None);
+    }
+
+    /// Broadcast a new record on a named branch to matching subscriptions.
+    pub fn broadcast_record_on_branch(&self, record: &Record, branch_name: &str) {
+        self.broadcast_record_impl(record, Some(branch_name));
+    }
+
+    fn broadcast_record_impl(&self, record: &Record, branch_name: Option<&str>) {
         let summary = RecordSummary::from_record(record, self.payload_threshold);
         let event = StoreEvent::Record { record: summary };
 
-        self.broadcast(|sub| sub.caught_up && sub.matches_record(record), event);
+        self.broadcast(
+            |sub| sub.caught_up && sub.matches_record(record, branch_name),
+            event,
+        );
     }
 
     /// Broadcast a state snapshot to matching subscriptions.
@@ -179,7 +207,7 @@ impl SubscriptionManager {
             total_length,
         };
 
-        self.broadcast(|sub| sub.matches_state(state_id), event);
+        self.broadcast(|sub| sub.matches_state(state_id, None), event);
     }
 
     /// Broadcast a state delta to matching subscriptions.
@@ -196,13 +224,37 @@ impl SubscriptionManager {
         operation: StateOperation,
         sequence: Sequence,
     ) {
+        self.broadcast_state_delta_impl(state_id, operation, sequence, None);
+    }
+
+    /// Broadcast a state delta on a named branch to matching subscriptions.
+    pub fn broadcast_state_delta_on_branch(
+        &self,
+        state_id: &str,
+        operation: StateOperation,
+        sequence: Sequence,
+        branch_name: &str,
+    ) {
+        self.broadcast_state_delta_impl(state_id, operation, sequence, Some(branch_name));
+    }
+
+    fn broadcast_state_delta_impl(
+        &self,
+        state_id: &str,
+        operation: StateOperation,
+        sequence: Sequence,
+        branch_name: Option<&str>,
+    ) {
         let event = StoreEvent::StateDelta {
             state_id: state_id.to_string(),
             operation,
             sequence,
         };
 
-        self.broadcast(|sub| sub.caught_up && sub.matches_state(state_id), event);
+        self.broadcast(
+            |sub| sub.caught_up && sub.matches_state(state_id, branch_name),
+            event,
+        );
     }
 
     /// Broadcast branch head update.
@@ -441,6 +493,58 @@ mod tests {
         assert!(matches!(
             manager.mark_caught_up(handle.id),
             Err(StoreError::SubscriptionDropped)
+        ));
+    }
+
+    #[test]
+    fn branch_filter_selects_only_matching_live_records_and_state_deltas() {
+        let manager = SubscriptionManager::new();
+        let handle = manager.subscribe(SubscriptionConfig {
+            filter: SubscriptionFilter {
+                branch: Some("work".to_string()),
+                include_records: true,
+                include_state_changes: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        manager.mark_caught_up(handle.id).unwrap();
+        assert!(matches!(handle.try_recv().unwrap(), StoreEvent::CaughtUp));
+
+        let mut main_rec = make_test_record("note");
+        main_rec.id = RecordId(1);
+        let mut work_rec = make_test_record("note");
+        work_rec.id = RecordId(2);
+
+        manager.broadcast_record_on_branch(&main_rec, "main");
+        manager.broadcast_record_on_branch(&work_rec, "work");
+        manager.broadcast_state_delta_on_branch(
+            "mood",
+            StateOperation::Set(b"\"main\"".to_vec()),
+            Sequence(1),
+            "main",
+        );
+        manager.broadcast_state_delta_on_branch(
+            "mood",
+            StateOperation::Set(b"\"work\"".to_vec()),
+            Sequence(2),
+            "work",
+        );
+
+        match handle.try_recv().unwrap() {
+            StoreEvent::Record { record } => assert_eq!(record.id, 2),
+            other => panic!("expected work record, got {:?}", other),
+        }
+        match handle.try_recv().unwrap() {
+            StoreEvent::StateDelta { state_id, sequence, .. } => {
+                assert_eq!(state_id, "mood");
+                assert_eq!(sequence, Sequence(2));
+            }
+            other => panic!("expected work state delta, got {:?}", other),
+        }
+        assert!(matches!(
+            handle.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
         ));
     }
 }
