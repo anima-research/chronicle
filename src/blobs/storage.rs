@@ -99,7 +99,24 @@ impl BlobStorage {
     /// Create a new blob storage at the given path.
     pub fn new(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        fs::create_dir_all(&path)?;
+        if let Err(err) = fs::create_dir_all(&path) {
+            let detail = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() && fs::metadata(&path).is_err() => {
+                    format!(
+                        "{} is a symbolic link that leads to nothing; blobs must be a directory: {err}",
+                        path.display()
+                    )
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    format!(
+                        "{} is not a directory, so it cannot hold a Chronicle store's blobs: {err}",
+                        path.display()
+                    )
+                }
+                _ => format!("cannot prepare blob directory {}: {err}", path.display()),
+            };
+            return Err(io::Error::new(err.kind(), detail).into());
+        }
 
         let cache_size = NonZeroUsize::new(cache_size.max(1)).unwrap();
 

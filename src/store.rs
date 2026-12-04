@@ -902,7 +902,7 @@ impl Store {
         self.branches.update_head(branch.id, next_seq)?;
 
         // Broadcast to subscribers
-        self.subscriptions.broadcast_record(&record);
+        self.subscriptions.broadcast_record_on_branch(&record, &branch.name);
         self.subscriptions.broadcast_branch_head(&branch.name, next_seq);
 
         Ok(record)
@@ -1641,7 +1641,8 @@ impl Store {
         }
 
         // Broadcast state delta to subscribers
-        self.subscriptions.broadcast_state_delta(state_id, operation, next_seq);
+        self.subscriptions
+            .broadcast_state_delta_on_branch(state_id, operation, next_seq, &branch.name);
         self.subscriptions.broadcast_branch_head(&branch.name, next_seq);
 
         // Auto-snapshot if needed (based on strategy thresholds)
@@ -2566,7 +2567,17 @@ impl Store {
                     break;
                 }
                 op if crate::state::is_non_append_change(op) => return Ok(None),
-                _ => {}
+                StateOperation::TreeSet { .. }
+                | StateOperation::TreeRemove { .. }
+                | StateOperation::TreeBatch { .. }
+                | StateOperation::TreeDeltaSnapshot(_) => return Ok(None),
+                // Any other variant (exhaustive via arms above) cannot be safely
+                // consolidated into an append-only DeltaSnapshot.
+                StateOperation::Redact { .. }
+                | StateOperation::Edit { .. }
+                | StateOperation::Set(_)
+                | StateOperation::Delta { .. }
+                | StateOperation::Field { .. } => return Ok(None),
             }
 
             current_offset = update.prev_update_offset;
@@ -3686,7 +3697,7 @@ impl Store {
     /// `catch_up_subscription`, replaying the given branch's states and
     /// records instead of the current branch's.
     pub fn catch_up_subscription_on(&self, branch_id: BranchId, id: SubscriptionId) -> Result<()> {
-        let current_branch = self.branch_by_id(branch_id)?;
+        let handle_branch = self.branch_by_id(branch_id)?;
         let config = self
             .subscriptions
             .get_config(id)
@@ -3700,6 +3711,17 @@ impl Store {
             }
         };
 
+        // An explicit branch filter selects that branch for catch-up replay;
+        // otherwise replay the handle's branch.
+        let target_branch = match &config.filter.branch {
+            Some(name) => self
+                .branches
+                .get_branch(name)
+                .ok_or_else(|| StoreError::BranchNotFound(name.clone()))?,
+            None => handle_branch,
+        };
+        let target_branch_id = target_branch.id;
+
         // Send state snapshots for subscribed states
         if config.filter.include_state_changes {
             let state_ids = match &config.filter.state_ids {
@@ -3709,16 +3731,17 @@ impl Store {
 
             for state_id in state_ids {
                 // Get state at the starting sequence, or current state if it didn't exist then
-                let (state_data, snapshot_seq) = match self.get_state_at_on(branch_id, &state_id, from_seq)? {
-                    Some(data) => (data, from_seq),
-                    None => {
-                        // State didn't exist at from_seq, try current state
-                        match self.get_state_on(branch_id, &state_id)? {
-                            Some(data) => (data, current_branch.head),
-                            None => continue, // State doesn't exist at all
+                let (state_data, snapshot_seq) =
+                    match self.get_state_at_on(target_branch_id, &state_id, from_seq)? {
+                        Some(data) => (data, from_seq),
+                        None => {
+                            // State didn't exist at from_seq, try current state
+                            match self.get_state_on(target_branch_id, &state_id)? {
+                                Some(data) => (data, target_branch.head),
+                                None => continue, // State doesn't exist at all
+                            }
                         }
-                    }
-                };
+                    };
 
                 // Check size limits and truncate if needed
                 let total_bytes = state_data.len();
@@ -3729,17 +3752,19 @@ impl Store {
                             serde_json::from_slice::<serde_json::Value>(&state_data)
                         {
                             let total_len = arr.len();
-                            // Send tail of the array that fits
-                            let mut size = 0;
+                            // Send tail of the array that fits, accounting for `[` and `]` (2 bytes)
+                            // plus `,` (1 byte) between adjacent elements.
+                            let mut size = 2usize;
                             let mut start_idx = total_len;
                             for (i, item) in arr.iter().rev().enumerate() {
                                 let item_size = serde_json::to_string(item)
                                     .map(|s| s.len())
                                     .unwrap_or(0);
-                                if size + item_size > config.max_snapshot_bytes {
+                                let sep = if start_idx < total_len { 1 } else { 0 };
+                                if size + sep + item_size > config.max_snapshot_bytes {
                                     break;
                                 }
-                                size += item_size;
+                                size += sep + item_size;
                                 start_idx = total_len - 1 - i;
                             }
                             let truncated_arr: Vec<_> = arr[start_idx..].to_vec();
@@ -3780,11 +3805,11 @@ impl Store {
         if config.filter.include_records {
             let payload_threshold = 4096; // Same as manager default
 
-            for result in self.iter_from_on(branch_id, from_seq) {
+            for result in self.iter_from_on(target_branch_id, from_seq) {
                 let (_offset, record) = result?;
 
-                // Skip records not on current branch
-                if record.branch != current_branch.id {
+                // Skip records not on target branch
+                if record.branch != target_branch_id {
                     continue;
                 }
 
@@ -6769,5 +6794,233 @@ mod tests {
         }
         store.update_state_strategy("items", changed.clone()).unwrap();
         assert_eq!(strategy(), format!("{changed:?}"));
+    }
+
+    #[test]
+    fn test_subscription_branch_filter_live_and_replay_records_and_states() {
+        use crate::subscriptions::{StoreEvent, SubscriptionConfig, SubscriptionFilter};
+
+        let dir = TempDir::new().unwrap();
+        let store = Store::create(test_config(&dir)).unwrap();
+        store
+            .register_state(StateRegistration {
+                id: "mood".into(),
+                strategy: crate::types::StateStrategy::Snapshot,
+                initial_value: None,
+            })
+            .unwrap();
+        store
+            .update_state("mood", StateOperation::Set(b"\"base\"".to_vec()))
+            .unwrap();
+
+        let work = store.create_branch("work", None).unwrap();
+        let main = store.current_branch();
+
+        // Write records and state updates to both branches
+        let _main_rec = store
+            .append_on(main.id, RecordInput::json("note", &json!("on main")).unwrap())
+            .unwrap();
+        let work_rec = store
+            .append_on(work.id, RecordInput::json("note", &json!("on work")).unwrap())
+            .unwrap();
+        store
+            .update_state_on(work.id, "mood", StateOperation::Set(b"\"on work\"".to_vec()))
+            .unwrap();
+        store
+            .update_state_on(main.id, "mood", StateOperation::Set(b"\"on main\"".to_vec()))
+            .unwrap();
+
+        // Catch-up replay with explicit branch filter "work" (invoked from main handle)
+        let replay_handle = store.subscribe(SubscriptionConfig {
+            from_sequence: Some(Sequence(0)),
+            filter: SubscriptionFilter {
+                branch: Some("work".into()),
+                record_types: Some(vec!["note".into()]),
+                include_records: true,
+                include_state_changes: true,
+                state_ids: Some(vec!["mood".into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        store.catch_up_subscription(replay_handle.id).unwrap();
+
+        let mut replayed_states = Vec::new();
+        let mut replayed_records = Vec::new();
+        loop {
+            match replay_handle.try_recv().unwrap() {
+                StoreEvent::StateSnapshot { state_id, data, .. } => {
+                    replayed_states.push((state_id, data));
+                }
+                StoreEvent::Record { record } => replayed_records.push(record.id),
+                StoreEvent::CaughtUp => break,
+                other => panic!("unexpected replay event: {:?}", other),
+            }
+        }
+        assert_eq!(replayed_states, vec![("mood".into(), json!("on work"))]);
+        assert_eq!(replayed_records, vec![work_rec.id.0]);
+
+        // Live writes on main must be filtered out; writes on work must arrive
+        let _live_main = store
+            .append_on(main.id, RecordInput::json("note", &json!("live main")).unwrap())
+            .unwrap();
+        let live_work = store
+            .append_on(work.id, RecordInput::json("note", &json!("live work")).unwrap())
+            .unwrap();
+        store
+            .update_state_on(main.id, "mood", StateOperation::Set(b"\"main again\"".to_vec()))
+            .unwrap();
+        store
+            .update_state_on(work.id, "mood", StateOperation::Set(b"\"work again\"".to_vec()))
+            .unwrap();
+
+        match replay_handle.try_recv().unwrap() {
+            StoreEvent::Record { record } => assert_eq!(record.id, live_work.id.0),
+            other => panic!("expected work live record, got {:?}", other),
+        }
+        match replay_handle.try_recv().unwrap() {
+            StoreEvent::StateDelta { state_id, operation, .. } => {
+                assert_eq!(state_id, "mood");
+                match operation {
+                    StateOperation::Set(bytes) => assert_eq!(bytes, b"\"work again\""),
+                    other => panic!("expected Set operation, got {:?}", other),
+                }
+            }
+            other => panic!("expected work live state delta, got {:?}", other),
+        }
+        assert!(replay_handle.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_subscription_array_snapshot_byte_cap_accounts_for_delimiters() {
+        use crate::subscriptions::{StoreEvent, SubscriptionConfig, SubscriptionFilter};
+
+        let dir = TempDir::new().unwrap();
+        let store = Store::create(test_config(&dir)).unwrap();
+        store
+            .register_state(StateRegistration {
+                id: "items".into(),
+                strategy: crate::types::StateStrategy::Snapshot,
+                initial_value: None,
+            })
+            .unwrap();
+        let payload = serde_json::to_vec(&json!(["é", "é"])).unwrap();
+        assert_eq!(payload.len(), 11); // ["é","é"] = 2 + 4 + 1 + 4 bytes
+        store.update_state("items", StateOperation::Set(payload)).unwrap();
+
+        let handle = store.subscribe(SubscriptionConfig {
+            max_snapshot_bytes: 9,
+            from_sequence: Some(store.current_branch().head),
+            filter: SubscriptionFilter {
+                include_state_changes: true,
+                state_ids: Some(vec!["items".into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        store.catch_up_subscription(handle.id).unwrap();
+
+        match handle.try_recv().unwrap() {
+            StoreEvent::StateSnapshot {
+                data,
+                truncated,
+                from_index,
+                total_length,
+                total_bytes,
+                ..
+            } => {
+                let delivered = serde_json::to_vec(&data).unwrap();
+                assert!(
+                    delivered.len() <= 9,
+                    "delivered {} bytes exceeds cap of 9",
+                    delivered.len()
+                );
+                assert_eq!(data, json!(["é"]));
+                assert!(truncated);
+                assert_eq!(from_index, Some(1));
+                assert_eq!(total_length, Some(2));
+                assert_eq!(total_bytes, 11);
+            }
+            other => panic!("expected StateSnapshot, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_delta_snapshot_does_not_drop_field_operations() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::create(test_config(&dir)).unwrap();
+        store
+            .register_state(StateRegistration {
+                id: "doc".into(),
+                strategy: crate::types::StateStrategy::AppendLog {
+                    delta_snapshot_every: 2,
+                    full_snapshot_every: 100,
+                },
+                initial_value: None,
+            })
+            .unwrap();
+
+        // Set initial object and apply a Field operation
+        store
+            .update_state("doc", StateOperation::Set(br#"{"a":1,"b":2}"#.to_vec()))
+            .unwrap();
+        store
+            .update_state(
+                "doc",
+                StateOperation::Field {
+                    name: "b".into(),
+                    operation: Box::new(StateOperation::Set(b"99".to_vec())),
+                },
+            )
+            .unwrap();
+
+        let main = store.current_branch().id;
+        let head = store.state.get_head(main, "doc").unwrap();
+        assert!(
+            head.has_non_append_since_snapshot,
+            "Field operation must mark has_non_append_since_snapshot"
+        );
+        assert!(
+            store.compute_delta_items(main, "doc").unwrap().is_none(),
+            "compute_delta_items must refuse delta consolidation across a Field operation"
+        );
+
+        // Reopen and verify the Field update survives cleanly
+        store.sync().unwrap();
+        drop(store);
+        let store = reopen(test_config(&dir));
+        let val: serde_json::Value =
+            serde_json::from_slice(&store.get_state("doc").unwrap().unwrap()).unwrap();
+        assert_eq!(val, json!({"a": 1, "b": 99}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_open_on_broken_symlink_blobs_names_the_path() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store");
+        let store = Store::create(StoreConfig { path: path.clone(), ..Default::default() }).unwrap();
+        store.sync().unwrap();
+        drop(store);
+
+        fs::remove_dir_all(path.join("blobs")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing-blobs-target"), path.join("blobs"))
+            .unwrap();
+
+        let err = match Store::open(StoreConfig { path: path.clone(), ..Default::default() }) {
+            Ok(_) => panic!("opening with broken blobs symlink must fail"),
+            Err(err) => err,
+        };
+        match err {
+            StoreError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+                let msg = io_err.to_string();
+                assert!(
+                    msg.contains("blobs") && msg.contains("symbolic link"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected StoreError::Io naming broken blobs symlink, got {other:?}"),
+        }
     }
 }

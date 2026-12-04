@@ -25,6 +25,84 @@ use std::thread::JoinHandle;
 // and keep napi's own status.
 type Result<T> = napi::Result<T, ErrorCode>;
 
+/// A `serde_json::Value` serialized to JavaScript with `napi_define_properties`
+/// so every object key — including `"__proto__"` — is created as an own data
+/// property instead of invoking `Object.prototype.__proto__`.
+#[derive(Clone)]
+pub struct JsJsonValue(serde_json::Value);
+
+impl ToNapiValue for JsJsonValue {
+    unsafe fn to_napi_value(
+        env: napi::sys::napi_env,
+        val: Self,
+    ) -> napi::Result<napi::sys::napi_value> {
+        use napi::sys;
+        use serde_json::Value;
+
+        match val.0 {
+            Value::Null => napi::bindgen_prelude::Null::to_napi_value(
+                env,
+                napi::bindgen_prelude::Null,
+            ),
+            Value::Bool(b) => bool::to_napi_value(env, b),
+            Value::Number(n) => serde_json::Number::to_napi_value(env, n),
+            Value::String(s) => String::to_napi_value(env, s),
+            Value::Array(arr) => {
+                let mut js_arr = std::ptr::null_mut();
+                napi::check_status!(
+                    sys::napi_create_array_with_length(env, arr.len(), &mut js_arr),
+                    "Failed to create JS array"
+                )?;
+                for (i, item) in arr.into_iter().enumerate() {
+                    let js_item = Self::to_napi_value(env, JsJsonValue(item))?;
+                    napi::check_status!(
+                        sys::napi_set_element(env, js_arr, i as u32, js_item),
+                        "Failed to set JS array element"
+                    )?;
+                }
+                Ok(js_arr)
+            }
+            Value::Object(map) => {
+                let mut js_obj = std::ptr::null_mut();
+                napi::check_status!(
+                    sys::napi_create_object(env, &mut js_obj),
+                    "Failed to create JS object"
+                )?;
+                if !map.is_empty() {
+                    let attrs = sys::PropertyAttributes::writable
+                        | sys::PropertyAttributes::enumerable
+                        | sys::PropertyAttributes::configurable;
+                    let mut descriptors = Vec::with_capacity(map.len());
+                    for (k, v) in map.into_iter() {
+                        let key = String::to_napi_value(env, k)?;
+                        let value = Self::to_napi_value(env, JsJsonValue(v))?;
+                        descriptors.push(sys::napi_property_descriptor {
+                            utf8name: std::ptr::null(),
+                            name: key,
+                            method: None,
+                            getter: None,
+                            setter: None,
+                            value,
+                            attributes: attrs,
+                            data: std::ptr::null_mut(),
+                        });
+                    }
+                    napi::check_status!(
+                        sys::napi_define_properties(
+                            env,
+                            js_obj,
+                            descriptors.len(),
+                            descriptors.as_ptr(),
+                        ),
+                        "Failed to define JS object properties"
+                    )?;
+                }
+                Ok(js_obj)
+            }
+        }
+    }
+}
+
 fn coded(code: ErrorCode, reason: impl ToString) -> napi::Error<ErrorCode> {
     napi::Error::new(code, reason)
 }
@@ -1362,15 +1440,15 @@ impl JsStore {
     }
 
     /// Get state as JSON.
-    #[napi]
-    pub fn get_state_json(&self, state_id: String) -> Result<Option<serde_json::Value>> {
+    #[napi(ts_return_type = "any | null")]
+    pub fn get_state_json(&self, state_id: String) -> Result<Option<JsJsonValue>> {
         let (store, branch) = self.target()?;
         let state = store.get_state_on(branch, &state_id).map_err(to_napi_error)?;
         match state {
             Some(bytes) => {
                 let value: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
-                Ok(Some(value))
+                Ok(Some(JsJsonValue(value)))
             }
             None => Ok(None),
         }
@@ -1682,12 +1760,12 @@ impl JsStore {
     /// whole once, so that it answers at the index of the items, and throws
     /// as `getStateLen` does where that read meets a record that it can't
     /// read.
-    #[napi]
+    #[napi(ts_return_type = "any | null")]
     pub fn get_state_item_json(
         &self,
         state_id: String,
         index: i64,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<JsJsonValue>> {
         if index < 0 {
             return Ok(None);
         }
@@ -1699,7 +1777,7 @@ impl JsStore {
             Some(bytes) => {
                 let value: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
-                Ok(Some(value))
+                Ok(Some(JsJsonValue(value)))
             }
             None => Ok(None),
         }
@@ -1720,12 +1798,12 @@ impl JsStore {
     /// state is materialized at most once for the whole call, not once per
     /// index. A request with no index that is zero or more (an empty one,
     /// or one of negative indices only) reads nothing.
-    #[napi]
+    #[napi(ts_return_type = "Array<any | null>")]
     pub fn get_state_items_json(
         &self,
         state_id: String,
         ordinals: Vec<i64>,
-    ) -> Result<Vec<Option<serde_json::Value>>> {
+    ) -> Result<Vec<Option<JsJsonValue>>> {
         // A negative index answers null without a read, as getStateItemJson's
         // does; only the others go to the store.
         let asked: Vec<Option<usize>> = ordinals.iter().map(|&i| usize::try_from(i).ok()).collect();
@@ -1748,6 +1826,7 @@ impl JsStore {
                 };
                 item.map(|bytes| {
                     serde_json::from_slice(&bytes)
+                        .map(JsJsonValue)
                         .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))
                 })
                 .transpose()
@@ -2003,12 +2082,12 @@ impl JsStore {
     }
 
     /// Get state as JSON at a specific sequence (historical access).
-    #[napi]
+    #[napi(ts_return_type = "any | null")]
     pub fn get_state_json_at(
         &self,
         state_id: String,
         at_sequence: i64,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<JsJsonValue>> {
         let (store, branch) = self.target()?;
         let state = store
             .get_state_at_on(branch, &state_id, Sequence(at_sequence as u64))
@@ -2017,7 +2096,7 @@ impl JsStore {
             Some(bytes) => {
                 let value: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
-                Ok(Some(value))
+                Ok(Some(JsJsonValue(value)))
             }
             None => Ok(None),
         }
