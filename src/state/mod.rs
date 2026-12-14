@@ -9,6 +9,7 @@ mod chain_walk;
 mod field_index;
 mod manager;
 mod operations;
+mod tracked;
 
 pub use cache::StateItems;
 pub use field_index::{FieldIndexKind, FieldIndexManager};
