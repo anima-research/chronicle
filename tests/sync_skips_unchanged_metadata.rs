@@ -1,0 +1,253 @@
+//! A sync encodes `state.bin` and `state-indexes.bin` only when they changed.
+//!
+//! Every sync used to encode both files and hash the bytes to find out that
+//! they matched the last save. On a resident's store (a 57 MB field index and
+//! a 12 MB state index) that was 27% of the host's main thread, though almost
+//! every sync wrote neither file. These tests pin what a skipped encode may
+//! never cost: a change that isn't saved, or a file someone else replaced or
+//! removed that isn't written again.
+
+use chronicle::{
+    FieldIndexKind, RecordInput, StateOperation, StateRegistration, StateStrategy, Store,
+    StoreConfig,
+};
+use serde_json::json;
+use std::fs;
+use std::time::Instant;
+use tempfile::TempDir;
+
+fn config(dir: &TempDir) -> StoreConfig {
+    StoreConfig {
+        path: dir.path().join("store"),
+        blob_cache_size: 100,
+        create_if_missing: true,
+    }
+}
+
+fn indexed_store(dir: &TempDir, items: usize) -> Store {
+    let store = Store::create(config(dir)).unwrap();
+    store
+        .register_state(StateRegistration {
+            id: "messages".to_string(),
+            strategy: StateStrategy::AppendLog {
+                delta_snapshot_every: 50,
+                full_snapshot_every: 100,
+            },
+            initial_value: None,
+        })
+        .unwrap();
+    let batch: Vec<Vec<u8>> = (0..items)
+        .map(|i| {
+            serde_json::to_vec(&json!({
+                "timestamp": i as f64,
+                "metadata": {"channelId": format!("channel-{}", i % 7)},
+                "text": "x",
+            }))
+            .unwrap()
+        })
+        .collect();
+    if !batch.is_empty() {
+        store.append_many_to_state("messages", batch).unwrap();
+    }
+    store
+        .register_state_field_index("messages", "/timestamp", FieldIndexKind::Number)
+        .unwrap();
+    store
+        .register_state_field_index("messages", "/metadata/channelId", FieldIndexKind::String)
+        .unwrap();
+    store
+}
+
+fn append_one(store: &Store, i: usize) {
+    store
+        .update_state(
+            "messages",
+            StateOperation::Append(
+                serde_json::to_vec(&json!({
+                    "timestamp": i as f64,
+                    "metadata": {"channelId": "late"},
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+}
+
+#[test]
+fn syncs_with_nothing_changed_encode_nothing() {
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir, 1000);
+    store.sync().unwrap();
+    let after_first = store.checkpoint_encode_count();
+    assert!(after_first >= 2, "the first sync encodes both files, got {after_first}");
+
+    for _ in 0..5 {
+        store.sync().unwrap();
+    }
+    assert_eq!(store.checkpoint_encode_count(), after_first);
+
+    // A record that touches no state leaves both files as they were.
+    store
+        .append(RecordInput::json("note", &json!({"n": 1})).unwrap())
+        .unwrap();
+    store.sync().unwrap();
+    assert_eq!(store.checkpoint_encode_count(), after_first);
+}
+
+#[test]
+fn a_state_append_is_saved_and_survives_reopen() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = indexed_store(&dir, 100);
+        store.sync().unwrap();
+        let before = store.checkpoint_encode_count();
+        append_one(&store, 100);
+        store.sync().unwrap();
+        assert!(store.checkpoint_encode_count() > before, "an append must be encoded");
+        // A sync with nothing new since encodes nothing again.
+        let after = store.checkpoint_encode_count();
+        store.sync().unwrap();
+        assert_eq!(store.checkpoint_encode_count(), after);
+    }
+    let store = Store::open(config(&dir)).unwrap();
+    assert_eq!(store.get_state_len("messages").unwrap(), Some(101));
+    // The index loaded from state-indexes.bin covers the late item.
+    let late = store
+        .query_state_index_eq("messages", "/metadata/channelId", "late", None, None)
+        .unwrap();
+    assert_eq!(late, vec![100]);
+}
+
+#[test]
+fn a_removed_or_replaced_file_is_written_again_with_nothing_changed() {
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir, 200);
+    store.sync().unwrap();
+    let state_bin = dir.path().join("store").join("state.bin");
+    let indexes_bin = dir.path().join("store").join("state-indexes.bin");
+    let state_bytes = fs::read(&state_bin).unwrap();
+    let index_bytes = fs::read(&indexes_bin).unwrap();
+
+    fs::remove_file(&indexes_bin).unwrap();
+    store.sync().unwrap();
+    assert_eq!(fs::read(&indexes_bin).unwrap(), index_bytes);
+
+    fs::write(&state_bin, b"short").unwrap();
+    store.sync().unwrap();
+    assert_eq!(fs::read(&state_bin).unwrap(), state_bytes);
+    drop(store);
+
+    let store = Store::open(config(&dir)).unwrap();
+    assert_eq!(store.get_state_len("messages").unwrap(), Some(200));
+}
+
+#[test]
+fn a_new_field_index_alone_is_saved() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = indexed_store(&dir, 50);
+        store.sync().unwrap();
+        store
+            .register_state_field_index("messages", "/text", FieldIndexKind::String)
+            .unwrap();
+        store.sync().unwrap();
+    }
+    let store = Store::open(config(&dir)).unwrap();
+    let all = store
+        .query_state_index_eq("messages", "/text", "x", None, None)
+        .unwrap();
+    assert_eq!(all.len(), 50);
+}
+
+fn copy_store(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// A process that dies after a sync that skipped its encodes, or between
+/// the writes of one, leaves files a reopen reads correctly: the copy taken
+/// at each point stands for the disk at a crash there.
+#[test]
+fn a_crash_after_skipped_or_partial_saves_reopens_correctly() {
+    let dir = TempDir::new().unwrap();
+    let live = dir.path().join("store");
+    let store = indexed_store(&dir, 300);
+    store.sync().unwrap();
+    store.sync().unwrap(); // skips both encodes
+    let after_skip = dir.path().join("crash-after-skip");
+    copy_store(&live, &after_skip);
+
+    // Appends with no sync since: the log holds them, the metadata doesn't.
+    for k in 0..5 {
+        append_one(&store, 300 + k);
+    }
+    let unsynced = dir.path().join("crash-unsynced");
+    copy_store(&live, &unsynced);
+
+    // A sync that saved state.bin but died before state-indexes.bin: the
+    // old index file beside the new state index.
+    store.sync().unwrap();
+    let torn = dir.path().join("crash-between-files");
+    copy_store(&live, &torn);
+    fs::copy(after_skip.join("state-indexes.bin"), torn.join("state-indexes.bin")).unwrap();
+    drop(store);
+
+    for (path, len) in [(&after_skip, 300usize), (&unsynced, 305), (&torn, 305)] {
+        let store = Store::open(StoreConfig {
+            path: path.clone(),
+            blob_cache_size: 100,
+            create_if_missing: false,
+        })
+        .unwrap();
+        let got = store.get_state_len("messages").unwrap().unwrap();
+        assert!(got == len || (path == &unsynced && got == 300), "{}: {got} items", path.display());
+        // Whatever the index file held, a registration leaves a query exact.
+        store
+            .register_state_field_index("messages", "/metadata/channelId", FieldIndexKind::String)
+            .unwrap();
+        let late = store
+            .query_state_index_eq("messages", "/metadata/channelId", "late", None, None)
+            .unwrap();
+        assert_eq!(late.len(), got - 300, "{}", path.display());
+        store.sync().unwrap();
+    }
+}
+
+/// Not a check: prints what a sync costs on a large indexed slot, with
+/// nothing changed and after one append. `cargo test --release --test
+/// sync_skips_unchanged_metadata -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn sync_cost_on_a_large_slot() {
+    let items: usize = std::env::var("SYNC_COST_ITEMS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300_000);
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir, items);
+    store.sync().unwrap();
+    let rounds = 20;
+    let t = Instant::now();
+    for _ in 0..rounds {
+        store.sync().unwrap();
+    }
+    let idle = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+    let t = Instant::now();
+    for k in 0..rounds {
+        append_one(&store, items + k);
+        store.sync().unwrap();
+    }
+    let append = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+    let indexes = fs::metadata(dir.path().join("store").join("state-indexes.bin"))
+        .unwrap()
+        .len();
+    println!(
+        "SYNC_COST items={items} state-indexes.bin={indexes} bytes: unchanged sync {idle:.2} ms, \
+         append+sync {append:.2} ms"
+    );
+}

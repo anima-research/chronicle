@@ -5,6 +5,7 @@
 //! stores recently reconstructed states for fast repeated access.
 
 use super::cache::{SharedCache, StateBytes, StateItems};
+use super::tracked::Tracked;
 use super::{FieldIndexKind, FieldIndexManager};
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
@@ -364,7 +365,7 @@ pub struct StateManager {
     checkpoint: Checkpoint,
 
     /// In-memory index (just heads + strategies, very small).
-    index: RwLock<StateIndex>,
+    index: Tracked<StateIndex>,
 
     /// LRU cache for reconstructed states (serialized bytes).
     ///
@@ -390,7 +391,7 @@ pub struct StateManager {
     /// maintained from every operation this manager records. Persisted to
     /// its own file (`state-indexes.bin`) alongside `state.bin` — see
     /// `save`/`load_from_file`.
-    field_indexes: RwLock<FieldIndexManager>,
+    field_indexes: Tracked<FieldIndexManager>,
 
     /// Path to the persisted field-index file, derived once at construction
     /// as a sibling of `path` (`state.bin` -> `state-indexes.bin`).
@@ -425,7 +426,7 @@ pub struct StateManager {
     /// doesn't change: `state.bin` is saved only after the log is synced,
     /// the open cuts only a torn last record, and a head past the log's end
     /// fails the open. So such a head holds what the entry counted.
-    counts: RwLock<HashMap<BranchId, HashMap<String, CountCheck>>>,
+    counts: Tracked<HashMap<BranchId, HashMap<String, CountCheck>>>,
 
     /// Number of times a state value was rebuilt from the log
     /// (`reconstruct_from_disk`). Everything served from a cache — this
@@ -433,6 +434,10 @@ pub struct StateManager {
     /// untouched, which makes it the observable for "this read did not
     /// re-materialize".
     reconstructions: AtomicU64,
+
+    /// How many times `save` encoded `state.bin` or the field indexes (see
+    /// `checkpoint_encode_count`).
+    checkpoint_encodes: AtomicU64,
 
     /// Code a test runs once at a named point of a read (see
     /// `run_test_hook`), so it can land a write or a count there, as another
@@ -464,16 +469,17 @@ impl StateManager {
         Ok(Self {
             path,
             checkpoint: Checkpoint::default(),
-            index: RwLock::new(StateIndex::default()),
+            index: Tracked::new(StateIndex::default()),
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
-            field_indexes: RwLock::new(FieldIndexManager::new()),
+            field_indexes: Tracked::new(FieldIndexManager::new()),
             field_index_path,
             retired_branches: parking_lot::Mutex::new(Vec::new()),
-            counts: RwLock::new(HashMap::new()),
+            counts: Tracked::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
+            checkpoint_encodes: AtomicU64::new(0),
             #[cfg(test)]
             test_hooks: parking_lot::Mutex::new(HashMap::new()),
         })
@@ -498,16 +504,17 @@ impl StateManager {
         let manager = Self {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
-            index: RwLock::new(StateIndex::default()),
+            index: Tracked::new(StateIndex::default()),
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
-            field_indexes: RwLock::new(FieldIndexManager::new()),
+            field_indexes: Tracked::new(FieldIndexManager::new()),
             field_index_path,
             retired_branches: parking_lot::Mutex::new(Vec::new()),
-            counts: RwLock::new(HashMap::new()),
+            counts: Tracked::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
+            checkpoint_encodes: AtomicU64::new(0),
             #[cfg(test)]
             test_hooks: parking_lot::Mutex::new(HashMap::new()),
         };
@@ -1008,6 +1015,21 @@ impl StateManager {
     }
 
     fn set_count_check(&self, branch_id: BranchId, state_id: &str, check: Option<CountCheck>) {
+        // A check that is already held as it would be set takes no write
+        // guard: a length read rechecks counts often, and every write guard
+        // makes the next sync encode state.bin again (see `save`).
+        {
+            let counts = self.counts.read();
+            let held = counts.get(&branch_id).and_then(|states| states.get(state_id));
+            let unchanged = match (&check, held) {
+                (Some(check), Some(held)) => check.at == held.at && check.exact == held.exact,
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+        }
         let mut counts = self.counts.write();
         match check {
             Some(check) => {
@@ -2045,6 +2067,13 @@ impl StateManager {
         self.reconstructions.load(Ordering::Relaxed)
     }
 
+    /// How many times `save` has encoded `state.bin` or the field indexes
+    /// since this manager was made. A save of a value it already saved, in
+    /// an unchanged file, encodes nothing.
+    pub fn checkpoint_encode_count(&self) -> u64 {
+        self.checkpoint_encodes.load(Ordering::Relaxed)
+    }
+
     /// Get cache statistics.
     pub fn cache_len(&self) -> usize {
         self.cache.read().len()
@@ -2200,9 +2229,67 @@ impl StateManager {
     /// Save state index to file.
     pub fn save(&self) -> Result<()> {
         let index = self.index.read();
+        let counts = self.counts.read();
+        // What both guards show, counted in write guards: a value this
+        // checkpoint already saved isn't encoded and hashed again. A store
+        // syncs after every batch, and most syncs change neither (a record
+        // append, or a field index that moved alone), so this skips the
+        // bulk of the work of a sync on a store with many states.
+        let version = (u128::from(self.index.generation()) << 64) | u128::from(self.counts.generation());
+        if !self.checkpoint.holds_version(&self.path, version) {
+            self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
+            self.save_index(&index, &counts, version)?;
+        }
+        drop(counts);
+        drop(index);
+
+        // Field indexes live in their own file (`state-indexes.bin`), kept
+        // separate from `state.bin`'s format on purpose: `state.bin` missing
+        // or version-mismatched is a hard-fail (chain-head offsets are load-
+        // bearing), while a missing/stale field-index file is recoverable
+        // (derived data — `load` returns `None` for it, never an error).
+        //
+        // Written AFTER `state.bin` is already saved above, and its
+        // own failure is deliberately swallowed (logged, not propagated):
+        // `state.bin` is the real durable data this function exists to
+        // protect, and a disk-full/permission failure writing the derived
+        // index must not make `Store::sync()` report failure for data that
+        // in fact saved fine — callers reading `sync()`'s `Result` as "did
+        // my durable data make it to disk" would otherwise get a false
+        // negative. The next successful `save()` (or a fresh
+        // `register_field_index`) recovers it; nothing is lost except the
+        // index itself, which is always rebuildable.
+        let field_indexes = self.field_indexes.read();
+        let field_version = u128::from(self.field_indexes.generation());
+        match field_indexes.save_versioned(&self.field_index_path, field_version) {
+            Ok(true) => {
+                self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %self.field_index_path.display(),
+                    "failed to persist state field indexes; state.bin (the durable data) synced \
+                     successfully regardless — the field index will be stale until the next \
+                     successful save or a fresh register_field_index call"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Encode and publish `state.bin` from the guards `save` holds.
+    fn save_index(
+        &self,
+        index: &StateIndex,
+        counts: &HashMap<BranchId, HashMap<String, CountCheck>>,
+        version: u128,
+    ) -> Result<()> {
         let encoded = rmp_serde::to_vec(&*index)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
-        let checks = rmp_serde::to_vec(&self.saved_count_checks(&index))
+        let checks = rmp_serde::to_vec(&Self::saved_count_checks(index, counts))
             .inspect_err(|e| {
                 tracing::warn!(
                     error = %e,
@@ -2224,40 +2311,13 @@ impl StateManager {
                 checks.as_slice(),
             ]);
         }
-        self.checkpoint.save(&self.path, &chunks)?;
-        drop(index);
-
-        // Field indexes live in their own file (`state-indexes.bin`), kept
-        // separate from `state.bin`'s format on purpose: `state.bin` missing
-        // or version-mismatched is a hard-fail (chain-head offsets are load-
-        // bearing), while a missing/stale field-index file is recoverable
-        // (derived data — `load` returns `None` for it, never an error).
-        //
-        // Written AFTER `state.bin` is already saved above, and its
-        // own failure is deliberately swallowed (logged, not propagated):
-        // `state.bin` is the real durable data this function exists to
-        // protect, and a disk-full/permission failure writing the derived
-        // index must not make `Store::sync()` report failure for data that
-        // in fact saved fine — callers reading `sync()`'s `Result` as "did
-        // my durable data make it to disk" would otherwise get a false
-        // negative. The next successful `save()` (or a fresh
-        // `register_field_index`) recovers it; nothing is lost except the
-        // index itself, which is always rebuildable.
-        if let Err(e) = self.field_indexes.read().save(&self.field_index_path) {
-            tracing::warn!(
-                error = %e,
-                path = %self.field_index_path.display(),
-                "failed to persist state field indexes; state.bin (the durable data) synced \
-                 successfully regardless — the field index will be stale until the next \
-                 successful save or a fresh register_field_index call"
-            );
-        }
-
-        Ok(())
+        self.checkpoint.save_versioned(&self.path, Some(version), &chunks)
     }
 
-    fn saved_count_checks(&self, index: &StateIndex) -> Vec<SavedCountCheck> {
-        let counts = self.counts.read();
+    fn saved_count_checks(
+        index: &StateIndex,
+        counts: &HashMap<BranchId, HashMap<String, CountCheck>>,
+    ) -> Vec<SavedCountCheck> {
         counts
             .iter()
             .flat_map(|(branch, states)| {

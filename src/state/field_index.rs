@@ -768,10 +768,29 @@ impl FieldIndexManager {
     /// a streaming/chunked build would be worth doing before this is used on
     /// multi-GB slots.
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.save_as(path, None)
+    }
+
+    /// `save`, unless this manager's checkpoint already holds the indexes at
+    /// `version` (the caller's count of changes to them) in an unchanged
+    /// file: then nothing is encoded. Encoding the indexes of a large slot
+    /// and hashing them is most of a store sync's work when they didn't
+    /// move.
+    /// Returns whether it encoded them.
+    pub(crate) fn save_versioned(&self, path: &Path, version: u128) -> Result<bool> {
+        if self.checkpoint.holds_version(path, version) {
+            return Ok(false);
+        }
+        self.save_as(path, Some(version))?;
+        Ok(true)
+    }
+
+    fn save_as(&self, path: &Path, version: Option<u128>) -> Result<()> {
         let encoded = rmp_serde::to_vec(self)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
-        self.checkpoint.save(
+        self.checkpoint.save_versioned(
             path,
+            version,
             &[
                 FIELD_INDEX_MAGIC,
                 &[FIELD_INDEX_VERSION],
