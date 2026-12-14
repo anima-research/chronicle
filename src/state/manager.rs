@@ -1370,11 +1370,8 @@ impl StateManager {
             .get(branch_id, state_id)
             .is_some_and(|current| current.head_offset == head.head_offset);
         if unmoved {
-            // Canonical items re-join to exactly the bytes (get_state_shared
-            // reads them that way when the byte cache has no entry), so the
-            // full bytes this lookup materialized aren't kept beside them: a
-            // large append-log slot was held twice, once whole and once item
-            // by item (a resident's 276k-message slot, GBs).
+            // Canonical items re-join to exactly these bytes (get_state_shared
+            // does so on a byte-cache miss), so don't hold the slot twice.
             if items.is_canonical() {
                 let mut bytes = self.cache.write();
                 if bytes.peek(&cache_key, head.head_offset).is_some() {
