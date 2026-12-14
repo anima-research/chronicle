@@ -1015,6 +1015,21 @@ impl StateManager {
     }
 
     fn set_count_check(&self, branch_id: BranchId, state_id: &str, check: Option<CountCheck>) {
+        // A check that is already held as it would be set takes no write
+        // guard: a length read rechecks counts often, and every write guard
+        // makes the next sync encode state.bin again (see `save`).
+        {
+            let counts = self.counts.read();
+            let held = counts.get(&branch_id).and_then(|states| states.get(state_id));
+            let unchanged = match (&check, held) {
+                (Some(check), Some(held)) => check.at == held.at && check.exact == held.exact,
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+        }
         let mut counts = self.counts.write();
         match check {
             Some(check) => {

@@ -190,6 +190,65 @@ fn appends_between_syncs_on_many_threads_are_all_saved() {
     assert_eq!(late.len(), 200, "every append is in the saved index");
 }
 
+fn copy_store(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// A process that dies after a sync that skipped its encodes, or between
+/// the writes of one, leaves files a reopen reads correctly: the copy taken
+/// at each point stands for the disk at a crash there.
+#[test]
+fn a_crash_after_skipped_or_partial_saves_reopens_correctly() {
+    let dir = TempDir::new().unwrap();
+    let live = dir.path().join("store");
+    let store = indexed_store(&dir, 300);
+    store.sync().unwrap();
+    store.sync().unwrap(); // skips both encodes
+    let after_skip = dir.path().join("crash-after-skip");
+    copy_store(&live, &after_skip);
+
+    // Appends with no sync since: the log holds them, the metadata doesn't.
+    for k in 0..5 {
+        append_one(&store, 300 + k);
+    }
+    let unsynced = dir.path().join("crash-unsynced");
+    copy_store(&live, &unsynced);
+
+    // A sync that saved state.bin but died before state-indexes.bin: the
+    // old index file beside the new state index.
+    store.sync().unwrap();
+    let torn = dir.path().join("crash-between-files");
+    copy_store(&live, &torn);
+    fs::copy(after_skip.join("state-indexes.bin"), torn.join("state-indexes.bin")).unwrap();
+    drop(store);
+
+    for (path, len) in [(&after_skip, 300usize), (&unsynced, 305), (&torn, 305)] {
+        let store = Store::open(StoreConfig {
+            path: path.clone(),
+            blob_cache_size: 100,
+            create_if_missing: false,
+        })
+        .unwrap();
+        let got = store.get_state_len("messages").unwrap().unwrap();
+        assert!(got == len || (path == &unsynced && got == 300), "{}: {got} items", path.display());
+        // Whatever the index file held, a registration leaves a query exact.
+        store
+            .register_state_field_index("messages", "/metadata/channelId", FieldIndexKind::String)
+            .unwrap();
+        let late = store
+            .query_state_index_eq("messages", "/metadata/channelId", "late", None, None)
+            .unwrap();
+        assert_eq!(late.len(), got - 300, "{}", path.display());
+        store.sync().unwrap();
+    }
+}
+
 /// Not a check: prints what a sync costs on a large indexed slot, with
 /// nothing changed and after one append. `cargo test --release --test
 /// sync_skips_unchanged_metadata -- --ignored --nocapture`.
