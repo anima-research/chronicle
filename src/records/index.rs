@@ -69,9 +69,8 @@ impl RecordIndex {
     ) -> Result<Self> {
         let index = Self::new(path)?;
 
-        // Iterate through all records in the log
-        for result in log.iter() {
-            let (offset, record) = result?;
+        // Every record in the log, through one buffered read of it.
+        log.for_each_buffered(|offset, record| {
             visit(offset, &record)?;
 
             // Add to all indexes
@@ -84,7 +83,8 @@ impl RecordIndex {
                 &record.caused_by,
                 &record.linked_to,
             );
-        }
+            Ok(())
+        })?;
 
         Ok(index)
     }
