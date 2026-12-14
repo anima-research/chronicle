@@ -34,8 +34,31 @@ pub(crate) struct Checkpoint {
 struct SavedCheckpoint {
     path: PathBuf,
     digest: [u8; 32],
+    /// The caller's count of changes to the saved value, if it gave one
+    /// (`save_versioned`): the same count again means the same bytes.
+    version: Option<u128>,
     identity: Handle,
     stamp: FileStamp,
+}
+
+impl SavedCheckpoint {
+    /// Whether `path` names the file this save published, unchanged since.
+    fn still_published(&self, path: &Path) -> bool {
+        // A name that is no longer a regular file goes on to publish,
+        // which refuses it. Opening a FIFO here would wait for a writer.
+        self.path == path
+            && fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+            && Handle::from_path(path).is_ok_and(|current| {
+                current == self.identity
+                    && current
+                        .as_file()
+                        .metadata()
+                        .and_then(FileStamp::read)
+                        .ok()
+                        .as_ref()
+                        == Some(&self.stamp)
+            })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,7 +96,30 @@ impl Checkpoint {
     /// couldn't be synced still counts, so a later save of the same bytes
     /// doesn't retry that sync.
     pub(crate) fn save(&self, path: &Path, chunks: &[&[u8]]) -> Result<()> {
-        self.save_with(path, chunks, || {
+        self.save_versioned(path, None, chunks)
+    }
+
+    /// Whether this writer's last save at `path` was of the value at
+    /// `version` and the file it published is still there unchanged. A
+    /// caller that counts the changes to its value asks this first and skips
+    /// encoding a value it already saved: for a large field index, encoding
+    /// and hashing the bytes cost far more than the write the digest skips.
+    pub(crate) fn holds_version(&self, path: &Path, version: u128) -> bool {
+        let saved = self.saved.lock();
+        saved
+            .as_ref()
+            .is_some_and(|previous| previous.version == Some(version) && previous.still_published(path))
+    }
+
+    /// `save`, remembering that the bytes are the value at `version` (see
+    /// `holds_version`). `None` remembers no version.
+    pub(crate) fn save_versioned(
+        &self,
+        path: &Path,
+        version: Option<u128>,
+        chunks: &[&[u8]],
+    ) -> Result<()> {
+        self.save_with_version(path, version, chunks, || {
             let published = atomic_write(path, |file| {
                 for chunk in chunks {
                     file.write_all(chunk)?;
@@ -97,9 +143,20 @@ impl Checkpoint {
         })
     }
 
+    #[cfg(test)]
     fn save_with(
         &self,
         path: &Path,
+        chunks: &[&[u8]],
+        publish: impl FnOnce() -> Result<File>,
+    ) -> Result<()> {
+        self.save_with_version(path, None, chunks, publish)
+    }
+
+    fn save_with_version(
+        &self,
+        path: &Path,
+        version: Option<u128>,
         chunks: &[&[u8]],
         publish: impl FnOnce() -> Result<File>,
     ) -> Result<()> {
@@ -109,26 +166,14 @@ impl Checkpoint {
         }
         let digest: [u8; 32] = hash.finalize().into();
         let mut saved = self.saved.lock();
-        if let Some(previous) = saved.as_ref() {
-            // A name that is no longer a regular file goes on to publish,
-            // which refuses it. Opening a FIFO here would wait for a writer.
-            if previous.path == path
-                && previous.digest == digest
-                && fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-            {
-                if let Ok(current) = Handle::from_path(path) {
-                    if current == previous.identity
-                        && current
-                            .as_file()
-                            .metadata()
-                            .and_then(FileStamp::read)
-                            .ok()
-                            .as_ref()
-                            == Some(&previous.stamp)
-                    {
-                        return Ok(());
-                    }
+        if let Some(previous) = saved.as_mut() {
+            if previous.digest == digest && previous.still_published(path) {
+                // The same bytes under another count: remember the newer one,
+                // so the next `holds_version` of it skips the encoding.
+                if version.is_some() {
+                    previous.version = version;
                 }
+                return Ok(());
             }
         }
 
@@ -145,6 +190,7 @@ impl Checkpoint {
                 *saved = Some(SavedCheckpoint {
                     path: path.to_owned(),
                     digest,
+                    version,
                     identity,
                     stamp,
                 });
@@ -531,6 +577,52 @@ mod tests {
         checkpoint.save(&path, &[b"new bytes"]).unwrap();
         assert_ne!(Handle::from_path(&path).unwrap(), before);
         assert_eq!(fs::read(&path).unwrap(), b"new bytes");
+    }
+
+    #[test]
+    fn a_version_is_held_only_while_its_file_is_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state-indexes.bin");
+        let checkpoint = Checkpoint::default();
+        assert!(!checkpoint.holds_version(&path, 1));
+        checkpoint.save_versioned(&path, Some(1), &[b"one"]).unwrap();
+        assert!(checkpoint.holds_version(&path, 1));
+        assert!(!checkpoint.holds_version(&path, 2), "another count is another value");
+        assert!(!checkpoint.holds_version(&dir.path().join("other.bin"), 1));
+
+        // The same bytes under a newer count: no publication, and the newer
+        // count is held from then on.
+        let before = Handle::from_path(&path).unwrap();
+        checkpoint
+            .save_with_version(&path, Some(2), &[b"one"], || {
+                panic!("unchanged bytes must not publish");
+            })
+            .unwrap();
+        assert_eq!(Handle::from_path(&path).unwrap(), before);
+        assert!(checkpoint.holds_version(&path, 2));
+
+        // A plain save of other bytes forgets the count.
+        checkpoint.save(&path, &[b"two"]).unwrap();
+        assert!(!checkpoint.holds_version(&path, 2));
+
+        checkpoint.save_versioned(&path, Some(3), &[b"three"]).unwrap();
+        fs::write(&path, b"edited").unwrap();
+        assert!(!checkpoint.holds_version(&path, 3), "a file changed under it");
+        checkpoint.save_versioned(&path, Some(3), &[b"three"]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"three");
+        fs::remove_file(&path).unwrap();
+        assert!(!checkpoint.holds_version(&path, 3), "a removed file");
+
+        // A failed publication holds nothing, so the next save of the same
+        // count publishes.
+        checkpoint.save_versioned(&path, Some(4), &[b"four"]).unwrap();
+        let failed = checkpoint.save_with_version(&path, Some(5), &[b"five"], || {
+            Err(io::Error::new(io::ErrorKind::Other, "publication failed").into())
+        });
+        assert!(failed.is_err());
+        assert!(!checkpoint.holds_version(&path, 4));
+        assert!(!checkpoint.holds_version(&path, 5));
+        assert!(checkpoint.clone().saved.lock().is_none(), "a clone holds no version");
     }
 
     #[test]

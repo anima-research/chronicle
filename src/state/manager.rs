@@ -5,6 +5,7 @@
 //! stores recently reconstructed states for fast repeated access.
 
 use super::cache::{SharedCache, StateBytes, StateItems};
+use super::tracked::Tracked;
 use super::{FieldIndexKind, FieldIndexManager};
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
@@ -336,7 +337,7 @@ pub struct StateManager {
     checkpoint: Checkpoint,
 
     /// In-memory index (just heads + strategies, very small).
-    index: RwLock<StateIndex>,
+    index: Tracked<StateIndex>,
 
     /// LRU cache for reconstructed states (serialized bytes).
     ///
@@ -362,7 +363,7 @@ pub struct StateManager {
     /// maintained from every operation this manager records. Persisted to
     /// its own file (`state-indexes.bin`) alongside `state.bin` — see
     /// `save`/`load_from_file`.
-    field_indexes: RwLock<FieldIndexManager>,
+    field_indexes: Tracked<FieldIndexManager>,
 
     /// Path to the persisted field-index file, derived once at construction
     /// as a sibling of `path` (`state.bin` -> `state-indexes.bin`).
@@ -399,6 +400,10 @@ pub struct StateManager {
     /// re-materialize".
     reconstructions: AtomicU64,
 
+    /// How many times `save` encoded `state.bin` or the field indexes (see
+    /// `checkpoint_encode_count`).
+    checkpoint_encodes: AtomicU64,
+
     /// Code a test runs once at a named point of a read (see
     /// `run_test_hook`), so it can land a write or a count there, as another
     /// thread can.
@@ -429,16 +434,17 @@ impl StateManager {
         Ok(Self {
             path,
             checkpoint: Checkpoint::default(),
-            index: RwLock::new(StateIndex::default()),
+            index: Tracked::new(StateIndex::default()),
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
-            field_indexes: RwLock::new(FieldIndexManager::new()),
+            field_indexes: Tracked::new(FieldIndexManager::new()),
             field_index_path,
             retired_branches: parking_lot::Mutex::new(Vec::new()),
             counts: RwLock::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
+            checkpoint_encodes: AtomicU64::new(0),
             #[cfg(test)]
             test_hooks: parking_lot::Mutex::new(HashMap::new()),
         })
@@ -463,16 +469,17 @@ impl StateManager {
         let manager = Self {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
-            index: RwLock::new(StateIndex::default()),
+            index: Tracked::new(StateIndex::default()),
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
-            field_indexes: RwLock::new(FieldIndexManager::new()),
+            field_indexes: Tracked::new(FieldIndexManager::new()),
             field_index_path,
             retired_branches: parking_lot::Mutex::new(Vec::new()),
             counts: RwLock::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
+            checkpoint_encodes: AtomicU64::new(0),
             #[cfg(test)]
             test_hooks: parking_lot::Mutex::new(HashMap::new()),
         };
@@ -1960,6 +1967,13 @@ impl StateManager {
         self.reconstructions.load(Ordering::Relaxed)
     }
 
+    /// How many times `save` has encoded `state.bin` or the field indexes
+    /// since this manager was made. A save of a value it already saved, in
+    /// an unchanged file, encodes nothing.
+    pub fn checkpoint_encode_count(&self) -> u64 {
+        self.checkpoint_encodes.load(Ordering::Relaxed)
+    }
+
     /// Get cache statistics.
     pub fn cache_len(&self) -> usize {
         self.cache.read().len()
@@ -2101,17 +2115,26 @@ impl StateManager {
     /// Save state index to file.
     pub fn save(&self) -> Result<()> {
         let index = self.index.read();
-        let encoded = rmp_serde::to_vec(&*index)
-            .map_err(|e| StoreError::Serialization(e.to_string()))?;
-        self.checkpoint.save(
-            &self.path,
-            &[
-                STATE_INDEX_MAGIC,
-                &[STATE_INDEX_VERSION],
-                &(encoded.len() as u64).to_le_bytes(),
-                &encoded,
-            ],
-        )?;
+        // The index's count of write guards, read under the read guard: a
+        // value this checkpoint already saved isn't encoded and hashed
+        // again. Most syncs change no head (a record append), so this skips
+        // the bulk of a sync's work on a store with large metadata.
+        let version = u128::from(self.index.generation());
+        if !self.checkpoint.holds_version(&self.path, version) {
+            self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
+            let encoded = rmp_serde::to_vec(&*index)
+                .map_err(|e| StoreError::Serialization(e.to_string()))?;
+            self.checkpoint.save_versioned(
+                &self.path,
+                Some(version),
+                &[
+                    STATE_INDEX_MAGIC,
+                    &[STATE_INDEX_VERSION],
+                    &(encoded.len() as u64).to_le_bytes(),
+                    &encoded,
+                ],
+            )?;
+        }
         drop(index);
 
         // Field indexes live in their own file (`state-indexes.bin`), kept
@@ -2130,14 +2153,22 @@ impl StateManager {
         // negative. The next successful `save()` (or a fresh
         // `register_field_index`) recovers it; nothing is lost except the
         // index itself, which is always rebuildable.
-        if let Err(e) = self.field_indexes.read().save(&self.field_index_path) {
-            tracing::warn!(
-                error = %e,
-                path = %self.field_index_path.display(),
-                "failed to persist state field indexes; state.bin (the durable data) synced \
-                 successfully regardless — the field index will be stale until the next \
-                 successful save or a fresh register_field_index call"
-            );
+        let field_indexes = self.field_indexes.read();
+        let field_version = u128::from(self.field_indexes.generation());
+        match field_indexes.save_versioned(&self.field_index_path, field_version) {
+            Ok(true) => {
+                self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %self.field_index_path.display(),
+                    "failed to persist state field indexes; state.bin (the durable data) synced \
+                     successfully regardless — the field index will be stale until the next \
+                     successful save or a fresh register_field_index call"
+                );
+            }
         }
 
         Ok(())

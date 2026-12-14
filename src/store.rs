@@ -3350,6 +3350,14 @@ impl Store {
         self.state.reconstruction_count()
     }
 
+    /// How many times a sync has encoded the state index (`state.bin`) or
+    /// the field indexes (`state-indexes.bin`) since this store was opened.
+    /// A sync after which neither changed encodes nothing. A diagnostic
+    /// counter, like `state_reconstruction_count`.
+    pub fn checkpoint_encode_count(&self) -> u64 {
+        self.state.checkpoint_encode_count()
+    }
+
     /// Drop every cached materialized state value. The next read of each
     /// state rebuilds it from the log. For tests and memory pressure; never
     /// needed for correctness.
