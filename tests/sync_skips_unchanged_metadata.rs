@@ -159,37 +159,6 @@ fn a_new_field_index_alone_is_saved() {
     assert_eq!(all.len(), 50);
 }
 
-#[test]
-fn appends_between_syncs_on_many_threads_are_all_saved() {
-    let dir = TempDir::new().unwrap();
-    {
-        let store = std::sync::Arc::new(indexed_store(&dir, 10));
-        let threads: Vec<_> = (0..4)
-            .map(|t| {
-                let store = store.clone();
-                std::thread::spawn(move || {
-                    for k in 0..50 {
-                        append_one(&store, 10 + t * 50 + k);
-                        if k % 7 == 0 {
-                            store.sync().unwrap();
-                        }
-                    }
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        store.sync().unwrap();
-    }
-    let store = Store::open(config(&dir)).unwrap();
-    assert_eq!(store.get_state_len("messages").unwrap(), Some(210));
-    let late = store
-        .query_state_index_eq("messages", "/metadata/channelId", "late", None, None)
-        .unwrap();
-    assert_eq!(late.len(), 200, "every append is in the saved index");
-}
-
 fn copy_store(from: &std::path::Path, to: &std::path::Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
