@@ -1370,6 +1370,17 @@ impl StateManager {
             .get(branch_id, state_id)
             .is_some_and(|current| current.head_offset == head.head_offset);
         if unmoved {
+            // Canonical items re-join to exactly the bytes (get_state_shared
+            // reads them that way when the byte cache has no entry), so the
+            // full bytes this lookup materialized aren't kept beside them: a
+            // large append-log slot was held twice, once whole and once item
+            // by item (a resident's 276k-message slot, GBs).
+            if items.is_canonical() {
+                let mut bytes = self.cache.write();
+                if bytes.peek(&cache_key, head.head_offset).is_some() {
+                    bytes.take(&cache_key, head.head_offset);
+                }
+            }
             self.items_cache
                 .write()
                 .put(cache_key, head.head_offset, Arc::clone(&items));
@@ -2550,6 +2561,40 @@ mod tests {
         assert_eq!(manager.checked_item_count(SIDE, "items").unwrap(), ItemCount::Counted(1), "the side branch holds one item");
         let side_items = manager.get_state_items(SIDE, "items").unwrap().unwrap();
         assert_eq!(side_items.len(), 1);
+    }
+
+    /// Items built from a full read replace the full bytes in the cache, and
+    /// a full read after them re-joins the items to the same bytes.
+    #[test]
+    fn canonical_items_replace_the_cached_full_bytes() {
+        let (_dir, log, manager) = setup_test();
+        manager
+            .register_state(StateRegistration {
+                id: "items".to_string(),
+                strategy: StateStrategy::AppendLog { delta_snapshot_every: 100, full_snapshot_every: 100 },
+                initial_value: None,
+            })
+            .unwrap();
+        let mut prev = None;
+        for i in 0..50u64 {
+            let op = StateOperation::Append(format!("{{\"n\":{i}}}").into_bytes());
+            let offset = append_state_update(&log, "items", prev, op.clone(), i + 1);
+            manager.record_update(TEST_BRANCH, "items", offset, &op).unwrap();
+            prev = Some(offset);
+        }
+        manager.clear_cache();
+        let whole = manager.get_state(TEST_BRANCH, "items").unwrap().unwrap();
+        let head = manager.get_head(TEST_BRANCH, "items").unwrap().head_offset;
+        assert!(manager.cache.read().peek("1:items", head).is_some(), "a full read caches the bytes");
+
+        let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
+        assert_eq!(items.len(), 50);
+        assert!(manager.cache.read().peek("1:items", head).is_none(), "the items replace the bytes");
+        assert!(manager.items_cache.read().peek("1:items", head).is_some());
+
+        let rebuilds = manager.reconstruction_count();
+        assert_eq!(manager.get_state(TEST_BRANCH, "items").unwrap().unwrap(), whole, "re-joined bytes are the same");
+        assert_eq!(manager.reconstruction_count(), rebuilds, "and come from the items, not the log");
     }
 
     /// The tree cache's form of #70: a write that moves the head while a
