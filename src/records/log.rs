@@ -572,12 +572,8 @@ impl RecordLog {
         Ok((record, file.stream_position()?))
     }
 
-    /// Visit every record from the start, in order, through one buffered
-    /// read of the file, holding the file's lock throughout. For whole-log
-    /// passes such as the record index rebuild at open, where `iter`'s seek
-    /// and dozen small reads per record cost a syscall each. Records written
-    /// since the last good fsync are read as `iter` reads them, from memory.
-    /// An error from a read or from `visit` ends the pass and is returned.
+    /// `iter` for whole-log passes: one buffered read of the synced file,
+    /// holding its lock, then the unsynced records as `iter` reads them.
     pub(crate) fn for_each_buffered(&self, mut visit: impl FnMut(u64, Record) -> Result<()>) -> Result<()> {
         let end = *self.file_size.read();
         let synced = self.unsynced.lock().synced_len.min(end);
@@ -1019,14 +1015,11 @@ impl RecordLog {
     }
 }
 
-/// How many bytes a whole-log pass reads from the file at a time. A record
-/// takes a dozen small reads to decode (magic, version, ids, lengths,
-/// payload); unbuffered, each was a syscall, plus a seek per record, which
-/// made the open of a 39 GB log take about two minutes.
+/// Buffer size for whole-log passes; unbuffered, each of a record's dozen
+/// small reads was a syscall.
 const SCAN_BUFFER_BYTES: usize = 4 << 20;
 
-/// A reader that counts the bytes read through it, so a buffered pass knows
-/// each record's end offset without asking the file (a syscall).
+/// Counts bytes read, so a buffered pass knows each record's end offset.
 struct Counted<R> {
     inner: R,
     read: u64,
@@ -1094,8 +1087,7 @@ mod tests {
                     .unwrap();
             }
         }
-        // Reopen (the open scan is buffered too), then add records that stay
-        // unsynced, so the pass reads the file and then memory.
+        // Unsynced records, so the pass reads the file and then memory.
         let log = RecordLog::open_with_sync_interval(&path, 1_000_000).unwrap();
         for i in 3000..3050u64 {
             log.append(RecordInput::raw("late", vec![7u8; 33]), BranchId(1), Sequence(i + 1)).unwrap();
@@ -1127,41 +1119,9 @@ mod tests {
         assert!(stopped.is_err());
         assert_eq!(visits, 10);
 
-        // Appends after a pass land where they should (the pass moved the
-        // file offset; append seeks).
+        // The pass moved the file offset; an append still lands at the end.
         log.append(RecordInput::raw("after", b"x".to_vec()), BranchId(1), Sequence(5000)).unwrap();
         assert_eq!(log.iter().last().unwrap().unwrap().1.record_type, "after");
-    }
-
-    /// Not a check: open time of a large log. `cargo test --release --lib
-    /// open_cost -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn open_cost_of_a_large_log() {
-        let records: u64 = std::env::var("OPEN_COST_RECORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(400_000);
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("log.bin");
-        {
-            let log = RecordLog::open_with_sync_interval(&path, 100_000).unwrap();
-            for i in 0..records {
-                log.append(RecordInput::raw("state_update", vec![(i % 251) as u8; 400]), BranchId(1), Sequence(i + 1))
-                    .unwrap();
-            }
-            log.sync().unwrap();
-        }
-        let size = std::fs::metadata(&path).unwrap().len();
-        let t = std::time::Instant::now();
-        let log = RecordLog::open(&path).unwrap();
-        let scan = t.elapsed();
-        let t = std::time::Instant::now();
-        let mut n = 0u64;
-        log.for_each_buffered(|_, _| { n += 1; Ok(()) }).unwrap();
-        let pass = t.elapsed();
-        let t = std::time::Instant::now();
-        let m = log.iter().count();
-        let iter = t.elapsed();
-        println!("OPEN_COST records={records} bytes={size}: open scan {:.0} ms, buffered pass {:.0} ms ({n}), iter pass {:.0} ms ({m})",
-            scan.as_secs_f64() * 1e3, pass.as_secs_f64() * 1e3, iter.as_secs_f64() * 1e3);
     }
 
     #[test]

@@ -69,7 +69,6 @@ impl RecordIndex {
     ) -> Result<Self> {
         let index = Self::new(path)?;
 
-        // Every record in the log, through one buffered read of it.
         log.for_each_buffered(|offset, record| {
             visit(offset, &record)?;
 
