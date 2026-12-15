@@ -116,6 +116,13 @@ impl<T> SharedCache<T> {
         self.entries.pop(key);
     }
 
+    /// Remove `key`'s entry if it is the one at `head_offset`.
+    pub(super) fn pop_at(&mut self, key: &str, head_offset: u64) {
+        if self.entries.peek(key).is_some_and(|entry| entry.head_offset == head_offset) {
+            self.entries.pop(key);
+        }
+    }
+
     /// Remove and return the value `key` should derive its next value from
     /// when its head moves on from `head_offset`: its own entry if that is
     /// where it was, otherwise a value another key holds there. `key`'s own

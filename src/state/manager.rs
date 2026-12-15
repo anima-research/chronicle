@@ -1369,14 +1369,13 @@ impl StateManager {
             .heads
             .get(branch_id, state_id)
             .is_some_and(|current| current.head_offset == head.head_offset);
+        #[cfg(test)]
+        self.run_test_hook("items lookup: head rechecked");
         if unmoved {
             // Canonical items re-join to exactly these bytes (get_state_shared
             // does so on a byte-cache miss), so don't hold the slot twice.
             if items.is_canonical() {
-                let mut bytes = self.cache.write();
-                if bytes.peek(&cache_key, head.head_offset).is_some() {
-                    bytes.take(&cache_key, head.head_offset);
-                }
+                self.cache.write().pop_at(&cache_key, head.head_offset);
             }
             self.items_cache
                 .write()
@@ -2592,6 +2591,35 @@ mod tests {
         let rebuilds = manager.reconstruction_count();
         assert_eq!(manager.get_state(TEST_BRANCH, "items").unwrap().unwrap(), whole, "re-joined bytes are the same");
         assert_eq!(manager.reconstruction_count(), rebuilds, "and come from the items, not the log");
+    }
+
+    /// A lookup drops the bytes at the head it read, not bytes another reader
+    /// has cached since at a newer head.
+    #[test]
+    fn a_lookup_leaves_bytes_cached_at_a_newer_head() {
+        let (_dir, log, manager) = setup_test();
+        manager
+            .register_state(StateRegistration {
+                id: "items".to_string(),
+                strategy: StateStrategy::AppendLog { delta_snapshot_every: 100, full_snapshot_every: 100 },
+                initial_value: None,
+            })
+            .unwrap();
+        let first = StateOperation::Append(b"1".to_vec());
+        let old = append_state_update(&log, "items", None, first.clone(), 1);
+        manager.record_update(TEST_BRANCH, "items", old, &first).unwrap();
+
+        manager.set_test_hook("items lookup: head rechecked", move |manager: &StateManager| {
+            let second = StateOperation::Append(b"2".to_vec());
+            let offset = append_state_update(&log, "items", Some(old), second.clone(), 2);
+            manager.record_update(TEST_BRANCH, "items", offset, &second).unwrap();
+            assert_eq!(manager.get_state(TEST_BRANCH, "items").unwrap().unwrap(), b"[1,2]");
+        });
+        manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
+
+        let head = manager.get_head(TEST_BRANCH, "items").unwrap().head_offset;
+        assert_ne!(head, old, "the write ran inside the lookup");
+        assert!(manager.cache.read().peek("1:items", head).is_some(), "the newer bytes stay cached");
     }
 
     /// The tree cache's form of #70: a write that moves the head while a
