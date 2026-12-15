@@ -184,23 +184,17 @@ fn register_indexes(store: &Store) {
     }
 }
 
-/// `large` adds a list that no write touches, whose index takes
-/// state-indexes.bin past 1 MiB: a store may save larger files less often.
+/// `large` adds states that no later write touches, whose long names take
+/// state.bin past 1 MiB: a store may save larger files less often.
 fn create(path: &Path, large: bool) {
     let store = Store::create(config(path)).unwrap();
     if large {
-        store
-            .register_state(StateRegistration {
-                id: "ballast".into(),
-                strategy: log_strategy(4),
-                initial_value: None,
-            })
-            .unwrap();
-        let items: Vec<Value> = (0..40_000).map(|n| json!({ "n": n })).collect();
-        store.update_state("ballast", StateOperation::Set(bytes(&json!(items)))).unwrap();
-        store.register_state_field_index("ballast", "/n", FieldIndexKind::Number).unwrap();
+        for n in 0..700 {
+            let id = format!("ballast/{n}/{}", "x".repeat(900));
+            store.update_state(&id, StateOperation::Set(b"[]".to_vec())).unwrap();
+        }
         store.sync().unwrap();
-        assert!(fs::metadata(path.join("state-indexes.bin")).unwrap().len() > 1 << 20);
+        assert!(fs::metadata(path.join("state.bin")).unwrap().len() > 1 << 20);
     }
     for slot in SLOTS {
         store
