@@ -2226,6 +2226,15 @@ impl StateManager {
         }))
     }
 
+    /// The size on disk of the two files `save` writes.
+    pub(crate) fn checkpoint_len(&self) -> u64 {
+        [&self.path, &self.field_index_path]
+            .iter()
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .sum()
+    }
+
     /// Save state index to file.
     pub fn save(&self) -> Result<()> {
         let index = self.index.read();

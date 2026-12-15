@@ -115,6 +115,10 @@ const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY;
 /// every MANIFEST holds.
 const MANIFEST_HEADER_LEN: u64 = STORE_MAGIC.len() as u64 + 1;
 
+/// The size of `state.bin` and `state-indexes.bin` together up to which every
+/// `sync` saves them.
+const MIN_AMORTIZED_CHECKPOINT: u64 = 1 << 20;
+
 /// Admission state protected by the store's write mutex.
 #[derive(Default)]
 struct WriteState {
@@ -124,6 +128,10 @@ struct WriteState {
     /// registration or metadata mutation saves the checkpoint again before
     /// it changes anything.
     checkpoint_required: bool,
+
+    /// The log length from which `sync` saves the checkpoint again. Until
+    /// then it only fsyncs the log, whose tail the next open replays.
+    checkpoint_due: u64,
 
     /// The branch creation or deletion whose own checkpoint is running.
     /// Subscribers hear of it once that checkpoint succeeds.
@@ -3383,7 +3391,11 @@ impl Store {
     /// Sync all data to disk.
     ///
     /// Flushes the record log and publishes the metadata checkpoints
-    /// (`state.bin`, `state-indexes.bin` and `branches.bin`). A failure to
+    /// (`state.bin`, `state-indexes.bin` and `branches.bin`). Once the first
+    /// two pass 1 MiB together, a call publishes them only when the log has
+    /// grown by their size since the last time, as every save rewrites them
+    /// whole; until then the open replays the updates from the log.
+    /// [`Store::checkpoint`] and a drop always publish them. A failure to
     /// save `state-indexes.bin` is only logged: field indexes are derived, and
     /// `register_state_field_index` rebuilds a missing or stale one.
     ///
@@ -3471,7 +3483,11 @@ impl Store {
     /// branch change has saved its checkpoint.
     pub fn sync(&self) -> Result<()> {
         let mut write = self.write_lock.lock();
-        self.sync_locked(&mut write)?;
+        if write.checkpoint_required || self.log.size() >= write.checkpoint_due {
+            self.sync_locked(&mut write)?;
+        } else {
+            self.log.sync()?;
+        }
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
         if !write.names_synced {
             let mut devices = crate::atomic_file::Devices::default();
@@ -3504,6 +3520,13 @@ impl Store {
         }
         self.blobs.sync_owed().map_err(in_sync)?;
         Ok(())
+    }
+
+    /// `sync`, publishing the metadata checkpoints however little the log has
+    /// grown.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.write_lock.lock().checkpoint_due = 0;
+        self.sync()
     }
 
     /// Make the MANIFEST name `required` format features before a record
@@ -3578,6 +3601,8 @@ impl Store {
         // before). They drop out of state.bin at the next sync.
         self.state.purge_retired_branches();
         write.checkpoint_required = false;
+        let saved = self.state.checkpoint_len();
+        write.checkpoint_due = if saved > MIN_AMORTIZED_CHECKPOINT { self.log.size() + saved } else { 0 };
         match write.pending_branch_event.take() {
             Some(BranchEvent::Created { branch, parent }) => {
                 self.subscriptions.broadcast_branch_created(&branch, parent)
@@ -4192,7 +4217,7 @@ fn lock_error(error: std::io::Error) -> StoreError {
 impl Drop for Store {
     fn drop(&mut self) {
         // Best-effort sync on drop. Nothing else would report its failure.
-        if let Err(error) = self.sync() {
+        if let Err(error) = self.checkpoint() {
             tracing::warn!(
                 %error,
                 path = %self.config.path.display(),

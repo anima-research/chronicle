@@ -729,7 +729,7 @@ impl JsStore {
             }
             // Sync before closing
             store
-                .sync()
+                .checkpoint()
                 .map_err(|error| match error {
                     StoreError::DurabilityLost(text) => StoreError::DurabilityLost(format!(
                         "{text}. That advice doesn't apply here: close() has closed this handle, \
@@ -2046,6 +2046,10 @@ impl JsStore {
     }
 
     /// Flush pending record/state contents and publish metadata checkpoints.
+    /// Once `state.bin` and `state-indexes.bin` pass 1 MiB together, it
+    /// publishes them only when the log has grown by their size since the last
+    /// time. Until then an open replays the updates from the log. `close()`
+    /// always publishes them.
     /// A failure to save field indexes is only logged, since they are derived.
     /// Once an fsync of the record log has failed, this call's own or a
     /// periodic one, records written since the last good fsync may not have

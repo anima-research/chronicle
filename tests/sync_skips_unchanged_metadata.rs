@@ -218,6 +218,49 @@ fn a_crash_after_skipped_or_partial_saves_reopens_correctly() {
     }
 }
 
+/// Past 1 MiB of checkpoints, a sync only fsyncs the log until the log has
+/// grown by their size. A crash in between loses nothing: the open replays
+/// the log, and the field indexes with it.
+#[test]
+fn a_large_checkpoint_is_saved_as_the_log_grows_not_at_each_sync() {
+    let dir = TempDir::new().unwrap();
+    let live = dir.path().join("store");
+    let items = 40_000;
+    let store = indexed_store(&dir, items);
+    store.sync().unwrap();
+    let size = |name: &str| fs::metadata(live.join(name)).unwrap().len();
+    let checkpoint = size("state.bin") + size("state-indexes.bin");
+    assert!(checkpoint > 1 << 20, "setup: a checkpoint of {checkpoint} bytes");
+    let saved = store.checkpoint_encode_count();
+    for k in 0..20 {
+        append_one(&store, items + k);
+        store.sync().unwrap();
+    }
+    assert_eq!(store.checkpoint_encode_count(), saved, "20 small appends don't rewrite the files");
+
+    let crashed = dir.path().join("crashed");
+    copy_store(&live, &crashed);
+    let reopened = Store::open(StoreConfig {
+        path: crashed,
+        blob_cache_size: 100,
+        create_if_missing: false,
+    })
+    .unwrap();
+    assert_eq!(reopened.get_state_len("messages").unwrap(), Some(items + 20));
+    let late = reopened
+        .query_state_index_eq("messages", "/metadata/channelId", "late", None, None)
+        .expect("the replay keeps the index, with no new registration");
+    assert_eq!(late, (items as u32..items as u32 + 20).collect::<Vec<_>>());
+
+    store.append(RecordInput::raw("note", vec![0; checkpoint as usize])).unwrap();
+    store.sync().unwrap();
+    let grown = store.checkpoint_encode_count();
+    assert_eq!(grown, saved + 2, "the log grew by the checkpoint's size: both files are saved");
+    append_one(&store, items + 20);
+    store.checkpoint().unwrap();
+    assert_eq!(store.checkpoint_encode_count(), grown + 2, "checkpoint() saves them at once");
+}
+
 /// Not a check: prints what a sync costs on a large indexed slot, with
 /// nothing changed and after one append. `cargo test --release --test
 /// sync_skips_unchanged_metadata -- --ignored --nocapture`.
