@@ -698,14 +698,10 @@ impl StateManager {
                 head.has_non_append_since_snapshot = false; // Reset the flag
                 // Update item count from snapshot: array-shaped (AppendLog) states
                 // count elements, map-shaped (Tree) states count entries.
-                head.item_count = match serde_json::from_slice::<serde_json::Value>(data) {
-                    Ok(serde_json::Value::Array(arr)) => {
-                        counted_from_value = true;
-                        arr.len()
-                    }
-                    Ok(serde_json::Value::Object(map)) => map.len(),
-                    _ => 0,
-                };
+                let items = super::operations::json_array_len(data);
+                counted_from_value = items.is_some();
+                head.item_count =
+                    items.unwrap_or_else(|| super::operations::snapshot_item_count(data));
                 head.item_count_at_last_full = head.item_count;
             }
             StateOperation::DeltaSnapshot(_) => {

@@ -1584,7 +1584,7 @@ impl Store {
             global_sequence: next_seq,
             state_id: state_id.to_string(),
             prev_update_offset,
-            operation: operation.clone(),
+            operation,
             timestamp: Timestamp::now(),
         };
 
@@ -1592,6 +1592,7 @@ impl Store {
         // StateUpdateRecord::decode gates on it, and pre-existing JSON
         // records (encoding Raw/Json) keep decoding via the fallback arm.
         let (payload, encoding) = update.encode()?;
+        let operation = update.operation;
         let mut input = RecordInput::raw("state_update", payload);
         input.encoding = encoding;
 

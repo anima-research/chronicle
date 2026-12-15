@@ -229,8 +229,6 @@ pub(crate) fn json_array_len(data: &[u8]) -> Option<usize> {
 
 /// The item count a full `Snapshot` stamps on a chain head: array elements
 /// for array-shaped states, entries for map-shaped ones, 0 for anything else.
-/// Same result as the `Value`-based count in `StateManager::record_update`
-/// for every payload this store writes, without building the tree.
 pub(crate) fn snapshot_item_count(data: &[u8]) -> usize {
     serde_json::from_slice::<TopLevelLen>(data)
         .map(|t| t.len)
