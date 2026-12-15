@@ -1122,7 +1122,8 @@ impl StateManager {
     pub fn get_state(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .get_state_shared(branch_id, state_id)?
-            .map(|state| state.data.clone()))
+            // Moves re-joined items out; cached bytes are shared, so copied.
+            .map(|state| Arc::unwrap_or_clone(state).data))
     }
 
     /// `get_state` without the final copy: the cached bytes themselves.

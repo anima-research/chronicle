@@ -179,6 +179,7 @@ impl<T> SharedCache<T> {
 }
 
 /// Materialized bytes of a state.
+#[derive(Clone)]
 pub(super) struct StateBytes {
     pub(super) data: Vec<u8>,
     /// Whether `data` is known to be this store's own serialization of the
