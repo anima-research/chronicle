@@ -131,12 +131,46 @@ struct WriteState {
 
     branch_list_save_began: bool,
 
+    /// Where the log ended and how many state updates were recorded when
+    /// this handle last saved `state.bin` and `state-indexes.bin`. `None`
+    /// before its first save, and when the next sync must save them whatever
+    /// their size; see `Store::state_checkpoint_due`.
+    state_saved_at: Option<StateSavedAt>,
+
     /// The format features the MANIFEST on disk names (0 for a version 1
     /// manifest). A write that needs one it lacks rewrites the MANIFEST
     /// first; see `Store::require_features`.
     features: u64,
 
     names_synced: bool,
+}
+
+/// What a save of the state files covered.
+#[derive(Clone, Copy)]
+struct StateSavedAt {
+    log_size: u64,
+    updates: u64,
+}
+
+/// State files smaller than this together are saved by each sync that finds
+/// them changed.
+const DEFER_STATE_FILES_FROM_BYTES: u64 = 1 << 20;
+
+/// A sync saves the state files once the log has grown by this much since
+/// they were saved, which bounds what an open replays.
+const DEFER_STATE_FILES_LOG_BYTES: u64 = 64 << 20;
+
+/// As `DEFER_STATE_FILES_LOG_BYTES`, for many small updates.
+const DEFER_STATE_FILES_UPDATES: u64 = 10_000;
+
+/// Whether a sync saves state files of `file_bytes`, after `log_growth` bytes
+/// of log and `updates` state updates since their last save. Waiting for the
+/// log to grow by their size keeps what saving them writes in proportion to
+/// what the store records; the two limits bound what an open replays.
+fn state_files_due(file_bytes: u64, log_growth: u64, updates: u64) -> bool {
+    file_bytes < DEFER_STATE_FILES_FROM_BYTES
+        || log_growth >= file_bytes.min(DEFER_STATE_FILES_LOG_BYTES)
+        || updates >= DEFER_STATE_FILES_UPDATES
 }
 
 /// A branch change to announce once a checkpoint persists it.
@@ -2682,8 +2716,15 @@ impl Store {
         let mut write = self.write_lock.lock();
         self.retry_metadata_checkpoint(&mut write)?;
         self.branch_by_id(branch_id)?;
-        self.state
-            .register_field_index(branch_id, state_id, field_path, kind)
+        let before = self.state.field_index_generation();
+        let registered = self
+            .state
+            .register_field_index(branch_id, state_id, field_path, kind);
+        // The log holds no registration to replay, so the next sync saves it.
+        if self.state.field_index_generation() != before {
+            write.state_saved_at = None;
+        }
+        registered
     }
 
     /// Query ordinals of a registered `Number` field index within
@@ -3469,8 +3510,30 @@ impl Store {
     /// Until that first call, a power loss can take a new store's directory
     /// and the parents that `create` made, even after a registration or a
     /// branch change has saved its checkpoint.
+    ///
+    /// Large state files aren't saved by every sync. Once `state.bin` and
+    /// `state-indexes.bin` reach 1 MiB together, a sync leaves them as they
+    /// are until the log has grown by their size (at most 64 MiB) or by
+    /// 10,000 state updates since their last save. The log this syncs holds
+    /// those updates, and an open replays them into both. A metadata call, a
+    /// new field index, [`Store::checkpoint`] and dropping the store save
+    /// both files whatever their size.
     pub fn sync(&self) -> Result<()> {
+        self.sync_all(false)
+    }
+
+    /// [`Store::sync`], saving `state.bin` and `state-indexes.bin` if they
+    /// changed at all, so that the next open replays nothing. Closing or
+    /// dropping the store does this.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.sync_all(true)
+    }
+
+    fn sync_all(&self, save_state_files: bool) -> Result<()> {
         let mut write = self.write_lock.lock();
+        if save_state_files {
+            write.state_saved_at = None;
+        }
         self.sync_locked(&mut write)?;
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
         if !write.names_synced {
@@ -3562,13 +3625,37 @@ impl Store {
         }
     }
 
+    /// Whether this sync saves `state.bin` and `state-indexes.bin`. A change
+    /// the log can't replay sets `checkpoint_required` or clears
+    /// `state_saved_at`. Everything else is a state update in the log, which
+    /// an open replays into both files' contents.
+    fn state_checkpoint_due(&self, write: &WriteState) -> bool {
+        if write.checkpoint_required {
+            return true;
+        }
+        let (Some(saved), Some(file_bytes)) = (write.state_saved_at, self.state.saved_file_bytes()) else {
+            return true;
+        };
+        state_files_due(
+            file_bytes,
+            self.log.size().saturating_sub(saved.log_size),
+            self.state.recorded_updates().saturating_sub(saved.updates),
+        )
+    }
+
     fn sync_locked_selecting(&self, write: &mut WriteState, current: BranchId) -> Result<()> {
         write.branch_list_save_began = false;
         // Sync the append-only log. After a failed fsync, this writes the
         // records since the last good one again first.
         self.log.sync()?;
-        // Sync small metadata files (O(states) and O(branches), typically tiny)
-        self.state.save()?;
+        if self.state_checkpoint_due(write) {
+            let saved_at = StateSavedAt {
+                log_size: self.log.size(),
+                updates: self.state.recorded_updates(),
+            };
+            self.state.save()?;
+            write.state_saved_at = Some(saved_at);
+        }
         #[cfg(test)]
         self.run_test_hook("checkpoint: branch list");
         write.branch_list_save_began = true;
@@ -4191,8 +4278,8 @@ fn lock_error(error: std::io::Error) -> StoreError {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        // Best-effort sync on drop. Nothing else would report its failure.
-        if let Err(error) = self.sync() {
+        // Best-effort checkpoint on drop. Nothing else would report its failure.
+        if let Err(error) = self.checkpoint() {
             tracing::warn!(
                 %error,
                 path = %self.config.path.display(),
@@ -4652,6 +4739,20 @@ mod tests {
         let blob = store.get_blob(&hash).unwrap().unwrap();
         assert_eq!(blob.content, content);
         assert_eq!(blob.content_type, "application/javascript");
+    }
+
+    #[test]
+    fn large_state_files_wait_for_the_log_to_grow() {
+        const MIB: u64 = 1 << 20;
+        // Small files: every sync that finds them changed saves them.
+        assert!(state_files_due(MIB - 1, 0, 0));
+        // Large ones wait for as much log as they hold...
+        assert!(!state_files_due(20 * MIB, 20 * MIB - 1, 1));
+        assert!(state_files_due(20 * MIB, 20 * MIB, 1));
+        // ...or 64 MiB of it, or many small updates.
+        assert!(!state_files_due(500 * MIB, 64 * MIB - 1, 9_999));
+        assert!(state_files_due(500 * MIB, 64 * MIB, 1));
+        assert!(state_files_due(500 * MIB, 0, 10_000));
     }
 
     #[test]

@@ -439,6 +439,10 @@ pub struct StateManager {
     /// `checkpoint_encode_count`).
     checkpoint_encodes: AtomicU64,
 
+    /// How many state updates `record_update` has taken in, replayed ones
+    /// included.
+    updates: AtomicU64,
+
     /// Code a test runs once at a named point of a read (see
     /// `run_test_hook`), so it can land a write or a count there, as another
     /// thread can.
@@ -480,6 +484,7 @@ impl StateManager {
             counts: Tracked::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
             checkpoint_encodes: AtomicU64::new(0),
+            updates: AtomicU64::new(0),
             #[cfg(test)]
             test_hooks: parking_lot::Mutex::new(HashMap::new()),
         })
@@ -515,6 +520,7 @@ impl StateManager {
             counts: Tracked::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
             checkpoint_encodes: AtomicU64::new(0),
+            updates: AtomicU64::new(0),
             #[cfg(test)]
             test_hooks: parking_lot::Mutex::new(HashMap::new()),
         };
@@ -659,6 +665,7 @@ impl StateManager {
         operation: &StateOperation,
         content_preserving: bool,
     ) -> Result<()> {
+        self.updates.fetch_add(1, Ordering::Relaxed);
         let mut index = self.index.write();
 
         let branch_heads = index.heads.by_branch.entry(branch_id).or_default();
@@ -2072,6 +2079,25 @@ impl StateManager {
     /// an unchanged file, encodes nothing.
     pub fn checkpoint_encode_count(&self) -> u64 {
         self.checkpoint_encodes.load(Ordering::Relaxed)
+    }
+
+    /// How many state updates this manager has recorded since it was made.
+    pub(crate) fn recorded_updates(&self) -> u64 {
+        self.updates.load(Ordering::Relaxed)
+    }
+
+    /// Moves with every change to the field indexes.
+    pub(crate) fn field_index_generation(&self) -> u64 {
+        self.field_indexes.generation()
+    }
+
+    /// The size of `state.bin` and `state-indexes.bin` together, as this
+    /// manager last saved them. `None` when it hasn't saved both, or when
+    /// either file isn't the one it saved.
+    pub(crate) fn saved_file_bytes(&self) -> Option<u64> {
+        let index = self.checkpoint.saved_len(&self.path)?;
+        let field_indexes = self.field_indexes.read().saved_len(&self.field_index_path)?;
+        Some(index + field_indexes)
     }
 
     /// Get cache statistics.

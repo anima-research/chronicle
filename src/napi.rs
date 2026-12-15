@@ -727,9 +727,9 @@ impl JsStore {
             if let Some(writer) = blob_writer.into_inner() {
                 writer.finish();
             }
-            // Sync before closing
+            // Sync before closing, state files included
             store
-                .sync()
+                .checkpoint()
                 .map_err(|error| match error {
                     StoreError::DurabilityLost(text) => StoreError::DurabilityLost(format!(
                         "{text}. That advice doesn't apply here: close() has closed this handle, \

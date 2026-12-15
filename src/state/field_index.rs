@@ -771,6 +771,12 @@ impl FieldIndexManager {
         self.save_as(path, None)
     }
 
+    /// The length of the file this manager last saved at `path`, while that
+    /// file is still there unchanged.
+    pub(crate) fn saved_len(&self, path: &Path) -> Option<u64> {
+        self.checkpoint.saved_len(path)
+    }
+
     /// `save`, unless this manager's checkpoint already holds the indexes at
     /// `version` (the caller's count of changes to them) in an unchanged
     /// file: then nothing is encoded. Encoding the indexes of a large slot
