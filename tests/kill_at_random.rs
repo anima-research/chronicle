@@ -184,8 +184,24 @@ fn register_indexes(store: &Store) {
     }
 }
 
-fn create(path: &Path) {
+/// `large` adds a list that no write touches, whose index takes
+/// state-indexes.bin past 1 MiB: a store may save larger files less often.
+fn create(path: &Path, large: bool) {
     let store = Store::create(config(path)).unwrap();
+    if large {
+        store
+            .register_state(StateRegistration {
+                id: "ballast".into(),
+                strategy: log_strategy(4),
+                initial_value: None,
+            })
+            .unwrap();
+        let items: Vec<Value> = (0..40_000).map(|n| json!({ "n": n })).collect();
+        store.update_state("ballast", StateOperation::Set(bytes(&json!(items)))).unwrap();
+        store.register_state_field_index("ballast", "/n", FieldIndexKind::Number).unwrap();
+        store.sync().unwrap();
+        assert!(fs::metadata(path.join("state-indexes.bin")).unwrap().len() > 1 << 20);
+    }
     for slot in SLOTS {
         store
             .register_state(StateRegistration {
@@ -363,12 +379,15 @@ fn a_writer_killed_at_any_moment_loses_no_call_that_returned() {
     let first = number("CHRONICLE_KILL_FIRST_SEED", 1);
     for seed in first..first + number("CHRONICLE_KILL_SEEDS", 2) {
         let root = TempDir::new().unwrap();
-        create(&root.path().join("store"));
+        let large = seed % 2 == 0;
+        create(&root.path().join("store"), large);
+        // The calls that save a large store's files take longer.
+        let longest = if large { 500_000 } else { 60_000 };
         let mut random = Random(!seed);
         let mut model = Model::new();
         let mut at = 0;
         for round in 0..number("CHRONICLE_KILL_ROUNDS", 15) {
-            let after = Duration::from_micros(random.below(60_000) as u64);
+            let after = Duration::from_micros(random.below(longest) as u64);
             let returned = kill(root.path(), seed, at, false, after);
             for _ in 0..random.below(3) {
                 let after = Duration::from_micros(random.below(30_000) as u64);
@@ -400,7 +419,7 @@ fn old_and_new_checkpoints_open_to_the_same_store() {
     for seed in 0..12 {
         let root = TempDir::new().unwrap();
         let dir = |name: &str| root.path().join(name);
-        create(&dir("store"));
+        create(&dir("store"), false);
         let mut model = Model::new();
 
         let store = open(&dir("store"));
