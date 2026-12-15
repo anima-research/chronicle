@@ -1,10 +1,10 @@
-//! A writer killed at any moment loses no write whose `sync` returned, and
-//! the store it leaves always opens to a value it really held.
+//! A writer killed at any moment loses no call that returned, synced or not:
+//! each write is in the log before its call returns, and an open replays it.
 //!
-//! A child applies a sequence of random writes that its seed determines, and
-//! says how far it has synced. The parent kills it, opens a copy of what it
-//! left, and looks for the store among the values the same sequence gives.
-//! These tests cover process death, not power loss.
+//! A child applies a sequence of random calls that its seed determines, and
+//! says when each has returned. The parent kills it, opens a copy of what it
+//! left, and compares that with the same sequence, with or without the call
+//! that the kill interrupted. These tests cover process death, not power loss.
 
 use chronicle::{
     BranchId, FieldIndexKind, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig,
@@ -21,7 +21,7 @@ use tempfile::TempDir;
 
 const SLOTS: [&str; 2] = ["items", "notes"];
 const CHANNELS: usize = 4;
-/// The child syncs at least once in this many writes.
+/// The child syncs once in this many calls.
 const SYNC_EVERY: u64 = 8;
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -308,13 +308,9 @@ fn killed_child() {
         let op = model.op(seed, at);
         apply(&store, &op);
         model.apply(&op);
-        // Every call but a write saves its own change before it returns.
-        let saved = !matches!(op, Op::Write { .. });
-        if saved || (at + 1) % SYNC_EVERY == 0 {
-            if !saved {
-                store.sync().unwrap();
-            }
-            acknowledge(at + 1);
+        acknowledge(at + 1);
+        if (at + 1) % SYNC_EVERY == 0 {
+            store.sync().unwrap();
         }
         if started.elapsed() > LIMIT {
             return;
@@ -322,8 +318,8 @@ fn killed_child() {
     }
 }
 
-/// Runs the child until `after` it has begun, kills it, and returns the last
-/// place in the sequence that it had synced.
+/// Runs the child until `after` it has begun, kills it, and returns how many
+/// calls of the sequence had returned.
 fn kill(root: &Path, seed: u64, from: u64, reopening: bool, after: Duration) -> u64 {
     let acks = root.join("acks");
     let _ = fs::remove_file(&acks);
@@ -360,7 +356,7 @@ fn kill(root: &Path, seed: u64, from: u64, reopening: bool, after: Duration) -> 
 }
 
 #[test]
-fn a_writer_killed_at_any_moment_loses_no_synced_write() {
+fn a_writer_killed_at_any_moment_loses_no_call_that_returned() {
     let number = |name: &str, default: u64| {
         std::env::var(name).map_or(default, |value| value.parse().unwrap())
     };
@@ -373,7 +369,7 @@ fn a_writer_killed_at_any_moment_loses_no_synced_write() {
         let mut at = 0;
         for round in 0..number("CHRONICLE_KILL_ROUNDS", 15) {
             let after = Duration::from_micros(random.below(60_000) as u64);
-            let synced = kill(root.path(), seed, at, false, after);
+            let returned = kill(root.path(), seed, at, false, after);
             for _ in 0..random.below(3) {
                 let after = Duration::from_micros(random.below(30_000) as u64);
                 kill(root.path(), seed, at, true, after);
@@ -383,11 +379,11 @@ fn a_writer_killed_at_any_moment_loses_no_synced_write() {
             let _ = fs::remove_dir_all(&copy);
             copy_dir(&root.path().join("store"), &copy);
             let found = read(&copy);
-            while at < synced || found != model {
+            while at < returned || found != model {
                 assert!(
-                    at <= synced + SYNC_EVERY,
-                    "seed {seed}, round {round}: the store holds none of the values from write \
-                     {synced}, the last one synced, to write {at}"
+                    at <= returned,
+                    "seed {seed}, round {round}: the store holds neither the {returned} calls \
+                     that returned nor those and the one after them"
                 );
                 model.apply(&model.op(seed, at));
                 at += 1;
@@ -460,8 +456,10 @@ fn old_and_new_checkpoints_open_to_the_same_store() {
             let _ = fs::remove_dir_all(&mixed);
             copy_dir(&dir("new"), &mixed);
             for file in ["state.bin", "state-indexes.bin", "branches.bin"] {
-                if !new.contains(&file) {
-                    fs::copy(dir("old").join(file), mixed.join(file)).unwrap();
+                // A release that keeps no such file leaves none to mix.
+                let old = dir("old").join(file);
+                if !new.contains(&file) && old.exists() {
+                    fs::copy(old, mixed.join(file)).unwrap();
                 }
             }
             let found = read(&mixed);
