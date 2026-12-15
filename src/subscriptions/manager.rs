@@ -152,10 +152,12 @@ impl SubscriptionManager {
 
     /// Broadcast a new record to matching subscriptions.
     pub fn broadcast_record(&self, record: &Record) {
-        let summary = RecordSummary::from_record(record, self.payload_threshold);
-        let event = StoreEvent::Record { record: summary };
-
-        self.broadcast(|sub| sub.caught_up && sub.matches_record(record), event);
+        self.broadcast(
+            |sub| sub.caught_up && sub.matches_record(record),
+            || StoreEvent::Record {
+                record: RecordSummary::from_record(record, self.payload_threshold),
+            },
+        );
     }
 
     /// Broadcast a state snapshot to matching subscriptions.
@@ -169,17 +171,18 @@ impl SubscriptionManager {
         from_index: Option<usize>,
         total_length: Option<usize>,
     ) {
-        let event = StoreEvent::StateSnapshot {
-            state_id: state_id.to_string(),
-            data,
-            sequence,
-            truncated,
-            total_bytes,
-            from_index,
-            total_length,
-        };
-
-        self.broadcast(|sub| sub.matches_state(state_id), event);
+        self.broadcast(
+            |sub| sub.matches_state(state_id),
+            || StoreEvent::StateSnapshot {
+                state_id: state_id.to_string(),
+                data,
+                sequence,
+                truncated,
+                total_bytes,
+                from_index,
+                total_length,
+            },
+        );
     }
 
     /// Broadcast a state delta to matching subscriptions.
@@ -196,56 +199,67 @@ impl SubscriptionManager {
         operation: StateOperation,
         sequence: Sequence,
     ) {
-        let event = StoreEvent::StateDelta {
-            state_id: state_id.to_string(),
-            operation,
-            sequence,
-        };
-
-        self.broadcast(|sub| sub.caught_up && sub.matches_state(state_id), event);
+        self.broadcast(
+            |sub| sub.caught_up && sub.matches_state(state_id),
+            || StoreEvent::StateDelta {
+                state_id: state_id.to_string(),
+                operation,
+                sequence,
+            },
+        );
     }
 
     /// Broadcast branch head update.
     pub fn broadcast_branch_head(&self, branch_name: &str, head: Sequence) {
-        let event = StoreEvent::BranchHead {
-            branch: branch_name.to_string(),
-            head,
-        };
-
-        self.broadcast(|sub| sub.caught_up && sub.wants_branch_events(), event);
+        self.broadcast(
+            |sub| sub.caught_up && sub.wants_branch_events(),
+            || StoreEvent::BranchHead {
+                branch: branch_name.to_string(),
+                head,
+            },
+        );
     }
 
     /// Broadcast branch created event.
     pub fn broadcast_branch_created(&self, branch: &Branch, parent_name: Option<String>) {
-        let summary = BranchSummary::from_branch(branch, parent_name);
-        let event = StoreEvent::BranchCreated { branch: summary };
-
-        self.broadcast(|sub| sub.caught_up && sub.wants_branch_events(), event);
+        self.broadcast(
+            |sub| sub.caught_up && sub.wants_branch_events(),
+            || StoreEvent::BranchCreated {
+                branch: BranchSummary::from_branch(branch, parent_name),
+            },
+        );
     }
 
     /// Broadcast branch deleted event.
     pub fn broadcast_branch_deleted(&self, name: &str) {
-        let event = StoreEvent::BranchDeleted {
-            name: name.to_string(),
-        };
-
-        self.broadcast(|sub| sub.caught_up && sub.wants_branch_events(), event);
+        self.broadcast(
+            |sub| sub.caught_up && sub.wants_branch_events(),
+            || StoreEvent::BranchDeleted {
+                name: name.to_string(),
+            },
+        );
     }
 
-    /// Internal broadcast helper. Drops subscribers that fail to receive.
-    fn broadcast<F>(&self, filter: F, event: StoreEvent)
+    /// Send an event to the subscriptions `filter` takes, building it only if
+    /// there is one: an event holds a copy of what was written. Drops
+    /// subscribers that fail to receive.
+    fn broadcast<F, E>(&self, filter: F, event: E)
     where
         F: Fn(&Subscription) -> bool,
+        E: FnOnce() -> StoreEvent,
     {
         let mut to_remove = Vec::new();
 
         {
             let subs = self.subscriptions.read();
-            for (id, sub) in subs.iter() {
-                if filter(sub) {
-                    if !sub.try_send(event.clone()) {
-                        to_remove.push(*id);
-                    }
+            let mut takers = subs.iter().filter(|(_, sub)| filter(*sub)).peekable();
+            if takers.peek().is_none() {
+                return;
+            }
+            let event = event();
+            for (id, sub) in takers {
+                if !sub.try_send(event.clone()) {
+                    to_remove.push(*id);
                 }
             }
         }
