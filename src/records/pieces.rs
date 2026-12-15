@@ -24,8 +24,10 @@ const STEP: usize = 16;
 /// small reads.
 const MAX_STEPS: usize = 1 << 14;
 
-/// The shortest range worth finding: a step costs 16 bytes.
-const MIN_BLOCK: usize = 32;
+/// The shortest range that is looked for. Rows of a table share shorter ones,
+/// such as their keys, and copying those breaks a value into more steps, which
+/// the values after it repeat.
+const MIN_BLOCK: usize = 64;
 
 /// About the most blocks of the earlier payload that are indexed, so comparing
 /// a large value takes at most 2 MiB beyond the two values.
@@ -47,7 +49,8 @@ pub(crate) fn split(earlier: &[u8], runs: &[Run], payload: &[u8]) -> Option<Vec<
     if runs.len().pow(2) > 4 * earlier.len() {
         return None;
     }
-    let mut out = Out { bytes: Vec::new(), steps: 0, runs, ends: Vec::with_capacity(runs.len()) };
+    let mut out =
+        Out { bytes: Vec::new(), steps: 0, inserted_at: 0, earlier, runs, ends: Vec::with_capacity(runs.len()) };
     out.bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.bytes.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
     let mut end = 0;
@@ -84,7 +87,8 @@ pub(crate) fn split(earlier: &[u8], runs: &[Run], payload: &[u8]) -> Option<Vec<
                 .take_while(|(a, b)| a == b)
                 .count();
             let ahead = same_start(&earlier[from + block..], &payload[at + block..]);
-            out.step(copied, &payload[done..at - back]);
+            out.copy(copied);
+            out.insert(&payload[done..at - back]);
             copied = (from - back, back + block + ahead);
             at += block + ahead;
             done = at;
@@ -104,7 +108,8 @@ pub(crate) fn split(earlier: &[u8], runs: &[Run], payload: &[u8]) -> Option<Vec<
             return None;
         }
     }
-    out.step(copied, &payload[done..]);
+    out.copy(copied);
+    out.insert(&payload[done..]);
     (out.bytes.len() <= limit && out.steps <= MAX_STEPS).then_some(out.bytes)
 }
 
@@ -152,35 +157,52 @@ fn malformed() -> StoreError {
 struct Out<'a> {
     bytes: Vec<u8>,
     steps: usize,
+    /// Where `bytes` counts the bytes that the last step inserts.
+    inserted_at: usize,
+    earlier: &'a [u8],
     runs: &'a [Run],
     /// Where each run ends in the earlier payload.
     ends: Vec<usize>,
 }
 
 impl Out<'_> {
-    /// Copy `len` bytes at `from` of the earlier payload, then insert `inserted`.
-    fn step(&mut self, (mut from, mut len): (usize, usize), inserted: &[u8]) {
-        if len == 0 && !inserted.is_empty() {
-            self.put(0, 0, inserted);
-        }
+    /// Copy `len` bytes at `from` of the earlier payload.
+    fn copy(&mut self, (mut from, mut len): (usize, usize)) {
         let mut i = self.ends.partition_point(|&end| end <= from);
         while len > 0 {
             let run = self.runs[i];
             let into = from - (self.ends[i] - run.len);
             let taken = len.min(run.len - into);
+            if taken > STEP {
+                self.step(run.offset + into as u64, taken);
+            } else {
+                let earlier = self.earlier;
+                self.insert(&earlier[from..from + taken]);
+            }
             from += taken;
             len -= taken;
-            self.put(run.offset + into as u64, taken, if len == 0 { inserted } else { &[] });
             i += 1;
         }
     }
 
-    fn put(&mut self, offset: u64, len: usize, inserted: &[u8]) {
+    fn insert(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.steps == 0 {
+            self.step(0, 0);
+        }
+        self.bytes.extend_from_slice(bytes);
+        let inserted = (self.bytes.len() - self.inserted_at - 4) as u32;
+        self.bytes[self.inserted_at..self.inserted_at + 4].copy_from_slice(&inserted.to_le_bytes());
+    }
+
+    fn step(&mut self, offset: u64, len: usize) {
         self.steps += 1;
         self.bytes.extend_from_slice(&offset.to_le_bytes());
         self.bytes.extend_from_slice(&(len as u32).to_le_bytes());
-        self.bytes.extend_from_slice(&(inserted.len() as u32).to_le_bytes());
-        self.bytes.extend_from_slice(inserted);
+        self.inserted_at = self.bytes.len();
+        self.bytes.extend_from_slice(&0u32.to_le_bytes());
     }
 }
 
@@ -249,7 +271,7 @@ mod tests {
         rows.push(b"{\"id\":\"new\"},".to_vec());
         let stored = log.write(&rows.concat());
         assert!(stored < 300, "{stored} bytes for three changes to {whole}");
-        assert!(log.write(&rows.concat()) <= HEADER + 6 * STEP, "an equal value holds no bytes of its own");
+        assert!(log.write(&rows.concat()) <= HEADER + 6 * STEP, "an equal value costs only steps");
     }
 
     #[test]
