@@ -529,6 +529,7 @@ impl Store {
         if let Some(id) = state.max_branch_id() {
             branches.reserve_id_after(id)?;
         }
+        state.keep_fields_of(|branch| branches.get_branch_by_id(branch).is_some());
 
         // Fail loudly if state metadata points past the (possibly truncated)
         // valid log — its offsets would otherwise dereference to garbage.

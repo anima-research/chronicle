@@ -186,8 +186,12 @@ impl FieldIndexes {
         self.by_branch.entry(branch).or_default().insert((state_id, pointer), Arc::new(index));
     }
 
-    pub(super) fn remove_branch(&mut self, branch: BranchId) -> bool {
-        self.by_branch.remove(&branch).is_some()
+    pub(super) fn remove_branch(&mut self, branch: BranchId) {
+        self.by_branch.remove(&branch);
+    }
+
+    pub(super) fn retain_branches(&mut self, keep: impl Fn(BranchId) -> bool) {
+        self.by_branch.retain(|branch, _| keep(*branch));
     }
 
     /// Save which fields are registered, unless the file already holds them

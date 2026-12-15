@@ -1950,6 +1950,13 @@ impl StateManager {
         self.release_branches(retired)
     }
 
+    /// Drop the registered fields of every branch that `exists` denies. A stop
+    /// between a deletion and the save after it leaves the branch's in the
+    /// file.
+    pub(crate) fn keep_fields_of(&self, exists: impl Fn(BranchId) -> bool) {
+        self.field_indexes.write().retain_branches(exists);
+    }
+
     pub(crate) fn release_branch(&self, branch_id: BranchId) {
         self.release_branches(vec![branch_id]);
     }
