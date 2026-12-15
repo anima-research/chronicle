@@ -6,22 +6,15 @@ use super::chain_walk::{ChainWalk, Reach, Step};
 use crate::error::Result;
 use crate::records::RecordLog;
 use crate::types::{PayloadEncoding, Record};
-use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_bytes::Bytes;
 use serde_json::value::RawValue;
 use std::sync::Arc;
 
-/// A `StateUpdateRecord` whose operation is on a list, with the value bytes
-/// where they are in the record. The fields and their order are the same.
+/// What a list's `StateUpdateRecord` says, read by field name as `encode`
+/// writes it, with the value bytes where they are in the record.
 #[derive(Deserialize)]
 struct Update<'a> {
-    #[serde(rename = "record_id")]
-    _record_id: IgnoredAny,
-    #[serde(rename = "global_sequence")]
-    _global_sequence: IgnoredAny,
-    #[serde(rename = "state_id")]
-    _state_id: IgnoredAny,
     prev_update_offset: Option<u64>,
     #[serde(borrow)]
     operation: Operation<'a>,
@@ -32,8 +25,6 @@ enum Operation<'a> {
     #[serde(borrow)]
     Set(&'a Bytes),
     Delta {
-        #[serde(rename = "old_hash")]
-        _old_hash: IgnoredAny,
         #[serde(borrow)]
         new_value: &'a Bytes,
     },
@@ -113,7 +104,7 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
             items.iter().map(|raw| item(raw.get().as_bytes())).collect()
         };
         Ok(step(match update.operation {
-            Operation::Set(text) | Operation::Snapshot(text) | Operation::Delta { new_value: text, .. } => {
+            Operation::Set(text) | Operation::Snapshot(text) | Operation::Delta { new_value: text } => {
                 if text.is_empty() { Some(Vec::new()) } else { list(text) }.map(Change::Whole)
             }
             Operation::DeltaSnapshot(text) => list(text).map(Change::Add),

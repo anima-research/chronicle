@@ -3052,8 +3052,20 @@ mod tests {
         let (_dir, log, manager) = setup_test();
         let mut prev = None;
         let mut write = |operation: StateOperation| {
-            let offset = append_state_update(&log, "items", prev, operation.clone(), 1);
-            manager.record_update(TEST_BRANCH, "items", offset, &operation).unwrap();
+            // As the store encodes it; `append_state_update` writes the older
+            // JSON form, whose items are always held.
+            let update = StateUpdateRecord {
+                record_id: crate::types::RecordId(0),
+                global_sequence: Sequence(1),
+                state_id: "items".into(),
+                prev_update_offset: prev,
+                operation,
+                timestamp: Timestamp::now(),
+            };
+            let (payload, encoding) = update.encode().unwrap();
+            let input = RecordInput { encoding, ..RecordInput::raw("state_update", payload) };
+            let (_, offset) = log.append(input, TEST_BRANCH, Sequence(1)).unwrap();
+            manager.record_update(TEST_BRANCH, "items", offset, &update.operation).unwrap();
             prev = Some(offset);
         };
         let held = || manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap().held_bytes();
