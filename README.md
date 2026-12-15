@@ -46,6 +46,7 @@ store.getStateJson('messages');            // still the two items
 // Blobs: bytes stored under their SHA-256 hash.
 const hash = store.storeBlob(Buffer.from('large data'), 'text/plain');
 store.getBlob(hash);                       // the same bytes
+store.getBlobLen(hash);                    // how many, without reading them
 
 store.close();
 ```

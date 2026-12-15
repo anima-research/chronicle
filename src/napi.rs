@@ -1097,6 +1097,20 @@ impl JsStore {
         Ok(blob.map(|b| Buffer::from(b.content)))
     }
 
+    /// How many bytes `getBlob` returns for this hash, or null for a blob
+    /// that isn't stored, without reading them: only the header of the blob's
+    /// file is read. It throws when the header can't be read, or when the file
+    /// of a blob stored whole is too short for the length it names. Other
+    /// damage shows only when `getBlob` reads the blob.
+    #[napi]
+    pub fn get_blob_len(&self, hash: String) -> Result<Option<i64>> {
+        let store = self.get_store()?;
+        let hash = crate::Hash::from_hex(&hash)
+            .map_err(|_| coded(ErrorCode::InvalidOperation, "Invalid hash"))?;
+        let len = store.blob_len(&hash).map_err(to_napi_error)?;
+        Ok(len.map(|len| len as i64))
+    }
+
     // --- Branches ---
 
     /// The parent a fork uses when `from` is omitted: the pinned branch on a
