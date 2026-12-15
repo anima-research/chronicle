@@ -454,7 +454,9 @@ impl Store {
     /// bytes as the open finds it, while `state.bin` holds a state head, is
     /// refused with `Corruption`, naming it empty: an open by an earlier
     /// release creates such a file where the log is missing, and so can an
-    /// open that cuts off an incomplete first record.
+    /// open that cuts off an incomplete first record. A store that holds
+    /// `state.bin` and has no `branches.bin` is refused with `Corruption`
+    /// where its log or `state.bin` names a branch besides main.
     pub fn open(config: StoreConfig) -> Result<Self> {
         // Verify manifest
         Self::verify_manifest(&config.path)?;
@@ -496,6 +498,7 @@ impl Store {
         let mut state = StateManager::load(config.path.join("state.bin"))?;
         let branches = BranchManager::load(config.path.join("branches.bin"))?;
         Self::refuse_an_emptied_log(&config.path, &log, &state)?;
+        Self::refuse_a_lost_branch_list(&config.path, &log, &state, &branches)?;
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         blobs.remove_staging_files();
 
@@ -3922,6 +3925,29 @@ impl Store {
             path.join("records.log").display(),
             path.join("state.bin").display(),
             Self::start_over(path, "keeps the empty records.log and the blobs")?
+        )))
+    }
+
+    /// `branches` is what a missing `branches.bin` loads as: main alone. That
+    /// is right for a store that stopped during its first save, which writes
+    /// `state.bin` first.
+    fn refuse_a_lost_branch_list(
+        path: &Path,
+        log: &RecordLog,
+        state: &StateManager,
+        branches: &BranchManager,
+    ) -> Result<()> {
+        let mut named = log.max_sequences().keys().copied().chain(state.max_branch_id());
+        if Self::holds(path, "branches.bin")?
+            || !Self::holds(path, "state.bin")?
+            || named.all(|id| branches.get_branch_by_id(id).is_some())
+        {
+            return Ok(());
+        }
+        Err(StoreError::Corruption(format!(
+            "{} is missing, though the store has branches besides main, which an open without it would leave out. Restore the branches.bin that belongs with this store, then open the store again. If no copy of it exists, move state.bin and state-indexes.bin out of {}, and the next open rebuilds main from the log and leaves the other branches out",
+            path.join("branches.bin").display(),
+            path.display()
         )))
     }
 

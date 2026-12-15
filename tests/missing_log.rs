@@ -310,6 +310,36 @@ fn an_empty_log_under_a_state_head_is_named_empty_and_nothing_is_saved_or_create
     assert_eq!(files(&path), before, "the refused open changed the store's directory");
 }
 
+#[test]
+fn a_lost_branch_list_is_refused_unless_main_was_the_only_branch() {
+    for (forked, written) in [(false, false), (true, false), (true, true)] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store");
+        closed_store(&path, |store| {
+            with_state_history(store);
+            if forked {
+                store.create_branch("work", None).unwrap();
+            }
+            if written {
+                store.switch_branch("work").unwrap();
+                store.update_state("messages", StateOperation::Set(b"work".to_vec())).unwrap();
+            }
+        });
+        fs::remove_file(path.join("branches.bin")).unwrap();
+
+        if forked {
+            let before = files(&path);
+            let message = corruption(Store::open(config(&path)));
+            assert!(message.contains(&*path.join("branches.bin").to_string_lossy()), "{message}");
+            assert!(message.contains("Restore the branches.bin"), "{message}");
+            assert_eq!(files(&path), before, "a refused open changed the store's directory");
+            move_out(&path, &["state.bin", "state-indexes.bin"]);
+        }
+        let store = Store::open(config(&path)).unwrap();
+        assert_eq!(store.get_state("messages").unwrap(), Some(b"2".to_vec()));
+    }
+}
+
 fn assert_names_the_empty_log(message: &str, store: &Path, held: &str) {
     assert!(message.contains(&*store.join("records.log").to_string_lossy()), "{message}");
     let heads = format!("is empty, though {} holds heads", store.join("state.bin").to_string_lossy());
