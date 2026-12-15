@@ -178,10 +178,11 @@ impl BlobStorage {
     /// `BlobStorage` has written, or read and checked, is taken as stored
     /// without reading it again while a regular file of the same length, or a
     /// link to one, is at its name, until a read of it fails, in a
-    /// [`get`](Self::get) or in a store's check of the chunks a file names.
-    /// A `get` takes nothing as stored. A file naming chunks isn't: storing
-    /// the same content again reads it, and this store reads its chunks too.
-    /// A content type longer than 65,535 bytes is refused.
+    /// [`get`](Self::get), a [`content_len`](Self::content_len) or a store's
+    /// check of the chunks a file names. A `get` takes nothing as stored. A
+    /// file naming chunks isn't: storing the same content again reads it, and
+    /// this store reads its chunks too. A content type longer than 65,535
+    /// bytes is refused.
     pub fn store(&self, content: &[u8], content_type: &str) -> Result<Hash> {
         let content_type_len = content_type_len(content_type)?;
         let hash = Hash::from_bytes(content);
@@ -1634,11 +1635,14 @@ mod tests {
 
         // A file too short for the length it names is refused, not measured.
         let path = storage.blob_path(&whole);
-        let file = fs::read(&path).unwrap();
+        let mut file = fs::read(&path).unwrap();
         fs::write(&path, &file[..file.len() / 2]).unwrap();
         assert!(matches!(storage.content_len(&whole), Err(StoreError::InvalidFormat(_))));
 
-        // The storage that wrote it forgets it once it finds it so, and a store repairs it.
+        // A header damaged at the same length: the storage that wrote the blob
+        // took it as stored, and a store repairs it once its length was asked.
+        file[4] = 0;
+        fs::write(&path, &file).unwrap();
         assert!(stored.content_len(&whole).is_err());
         assert_eq!(stored.store(&content, "image/png").unwrap(), whole);
         assert_eq!(stored.get(&whole).unwrap().unwrap().content, content);
