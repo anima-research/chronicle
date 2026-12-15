@@ -554,6 +554,29 @@ impl RecordLog {
             .collect()
     }
 
+    /// Where the payload of `record`, read at `offset`, starts in the log.
+    pub(crate) fn payload_offset(record: &Record, offset: u64) -> u64 {
+        offset + (LOG_MAGIC.len() + 2 + 4 * 8 + 2 + record.record_type.len() + 1 + 4) as u64
+    }
+
+    /// Fill `bytes` from inside the record that holds `offset`. No checksum
+    /// covers a part of a record, so the caller checks what it reads.
+    pub(crate) fn read_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let mut file = self.file.write();
+        let unsynced = self.unsynced.lock();
+        if let Some(start) = offset.checked_sub(unsynced.synced_len) {
+            let kept = usize::try_from(start)
+                .ok()
+                .and_then(|start| unsynced.bytes.get(start..)?.get(..bytes.len()))
+                .ok_or_else(|| std::io::Error::from(ErrorKind::UnexpectedEof))?;
+            bytes.copy_from_slice(kept);
+            return Ok(());
+        }
+        drop(unsynced);
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(file.read_exact(bytes)?)
+    }
+
     fn read_one(&self, file: &mut File, offset: u64) -> Result<(Record, u64)> {
         {
             let unsynced = self.unsynced.lock();

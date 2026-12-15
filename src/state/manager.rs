@@ -4,7 +4,7 @@
 //! eliminating the need to keep all updates in memory. An LRU cache
 //! stores recently reconstructed states for fast repeated access.
 
-use super::cache::{SharedCache, StateBytes, StateItems};
+use super::cache::{reserialized, Item, SharedCache, StateBytes, StateItems};
 use super::tracked::Tracked;
 use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
 use crate::atomic_file::Checkpoint;
@@ -60,6 +60,10 @@ fn replaced_item_count(data: &[u8]) -> Option<usize> {
         super::operations::json_array_len(data)
     }
 }
+
+/// The most bytes of materialized states that the byte cache keeps. A larger
+/// value is read from the log each time.
+const MAX_CACHED_BYTES: usize = 64 << 20;
 
 /// What `StateManager::lookup_state_items` found for a state.
 enum ItemsLookup {
@@ -459,7 +463,7 @@ impl StateManager {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
             index: Tracked::new(StateIndex::default()),
-            cache: RwLock::new(SharedCache::new(cache_size)),
+            cache: RwLock::new(SharedCache::bounded(cache_size, MAX_CACHED_BYTES, |value| value.data.len())),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
@@ -493,7 +497,7 @@ impl StateManager {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
             index: Tracked::new(StateIndex::default()),
-            cache: RwLock::new(SharedCache::new(cache_size)),
+            cache: RwLock::new(SharedCache::bounded(cache_size, MAX_CACHED_BYTES, |value| value.data.len())),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
@@ -991,10 +995,11 @@ impl StateManager {
     pub fn get_state(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .get_state_shared(branch_id, state_id)?
-            .map(|state| state.data.clone()))
+            .map(|state| Arc::try_unwrap(state).map_or_else(|shared| shared.data.clone(), |own| own.data)))
     }
 
-    /// `get_state` without the final copy: the cached bytes themselves.
+    /// `get_state` without the final copy: the cached bytes themselves, for a
+    /// value that is cached.
     fn get_state_shared(
         &self,
         branch_id: BranchId,
@@ -1019,12 +1024,12 @@ impl StateManager {
         // The per-item form may be current when the bytes are not (it is
         // kept across writes, the bytes are dropped). Joining canonical
         // items yields exactly the bytes a reconstruction would serialize,
-        // without touching the log. Not cached: the items already hold the
-        // data, and a second full copy per branch is what this avoids.
+        // without decoding the chain. Not cached: a full copy per branch is
+        // what this avoids.
         if let Some(items) = self.items_cache.read().peek(&cache_key, head.head_offset) {
             if items.is_canonical() {
                 return Ok(Some(Arc::new(StateBytes {
-                    data: Self::join_items(&items, 0, items.len()),
+                    data: items.to_json(0, items.len())?,
                     canonical: true,
                 })));
             }
@@ -1047,21 +1052,6 @@ impl StateManager {
         Ok(Some(value))
     }
 
-    /// Items `start..end` re-joined as a JSON array (item bytes verbatim).
-    pub(crate) fn join_items(items: &StateItems, start: usize, end: usize) -> Vec<u8> {
-        let total: usize = items.range(start, end).map(|i| i.len() + 1).sum();
-        let mut out = Vec::with_capacity(total + 2);
-        out.push(b'[');
-        for (i, item) in items.range(start, end).enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(item);
-        }
-        out.push(b']');
-        out
-    }
-
     /// The value the per-item cache holds for the state after `operation`,
     /// derived from `items`, the value it held before. `None` when the new
     /// value cannot be derived (the entry is then dropped and the next read
@@ -1078,10 +1068,7 @@ impl StateManager {
         operation: &StateOperation,
         content_preserving: bool,
     ) -> Option<Arc<StateItems>> {
-        fn reserialize(item: &[u8]) -> Option<Arc<[u8]>> {
-            let value: serde_json::Value = serde_json::from_slice(item).ok()?;
-            serde_json::to_vec(&value).ok().map(Arc::from)
-        }
+        let reserialize = |item: &[u8]| Some(Item::Held(Arc::from(reserialized(item)?)));
 
         match operation {
             StateOperation::Snapshot(_) | StateOperation::DeltaSnapshot(_)
@@ -1096,7 +1083,7 @@ impl StateManager {
                 Some(items)
             }
             StateOperation::AppendMany(batch) => {
-                let batch: Vec<Arc<[u8]>> = batch
+                let batch: Vec<Item> = batch
                     .iter()
                     .map(|item| reserialize(item))
                     .collect::<Option<_>>()?;
@@ -1128,7 +1115,7 @@ impl StateManager {
     /// Get the current value of an array-shaped (AppendLog) state as
     /// per-item raw JSON byte spans.
     ///
-    /// The full state is materialized at most once; the split result is
+    /// The chain is read at most once; where the log holds each item is
     /// cached and shared out as `Arc`, so item and slice reads are
     /// O(returned data) instead of O(state size). Validity is governed by
     /// the same head_offset discipline as `get_state`. A write to the state
@@ -1192,35 +1179,46 @@ impl StateManager {
         #[cfg(test)]
         self.run_test_hook("items lookup: head read");
 
-        // Materialize the full state once (served from the byte cache when
-        // warm), then split into item spans without building a Value tree.
-        let state = match self.get_state_shared(branch_id, state_id)? {
-            Some(s) => s,
-            None => return Ok(ItemsLookup::NoValue),
+        // Read where the log holds each item. A value whose bytes are cached
+        // is small and is split instead, as is one that isn't a list or that
+        // `logged_items` can't read.
+        let cached = self.cache.write().get(&cache_key, head.head_offset).is_some();
+        let logged = match &self.log {
+            Some(log) if !cached => super::logged_items::read(log, head.head_offset)?,
+            _ => None,
         };
-
-        let items = if state.data.is_empty() {
-            StateItems::from_items(std::iter::empty(), state.canonical)
+        let items = if let Some(items) = logged {
+            self.reconstructions.fetch_add(1, Ordering::Relaxed);
+            items
         } else {
-            let raw: Vec<&serde_json::value::RawValue> = match serde_json::from_slice(&state.data) {
-                Ok(raw) => raw,
-                // serde_json reports a value of another type (an object, a
-                // string, ...) where it wanted a sequence as a data error, as
-                // soon as it sees the value's first byte, so malformed bytes
-                // that start like one (`{`, `123abc`) are a data error too.
-                // Only bytes that hold one JSON value are a value that isn't
-                // an array; the rest are malformed, which is an error.
-                Err(e) if e.classify() == serde_json::error::Category::Data => {
-                    if let Err(malformed) =
-                        serde_json::from_slice::<&serde_json::value::RawValue>(&state.data)
-                    {
-                        return Err(StoreError::Deserialization(malformed.to_string()));
-                    }
-                    return Ok(ItemsLookup::NotArray(e.to_string()));
-                }
-                Err(e) => return Err(StoreError::Deserialization(e.to_string())),
+            let state = match self.get_state_shared(branch_id, state_id)? {
+                Some(s) => s,
+                None => return Ok(ItemsLookup::NoValue),
             };
-            StateItems::from_items(raw.iter().map(|r| r.get().as_bytes()), state.canonical)
+
+            if state.data.is_empty() {
+                StateItems::from_items(std::iter::empty(), state.canonical)
+            } else {
+                let raw: Vec<&serde_json::value::RawValue> = match serde_json::from_slice(&state.data) {
+                    Ok(raw) => raw,
+                    // serde_json reports a value of another type (an object, a
+                    // string, ...) where it wanted a sequence as a data error, as
+                    // soon as it sees the value's first byte, so malformed bytes
+                    // that start like one (`{`, `123abc`) are a data error too.
+                    // Only bytes that hold one JSON value are a value that isn't
+                    // an array; the rest are malformed, which is an error.
+                    Err(e) if e.classify() == serde_json::error::Category::Data => {
+                        if let Err(malformed) =
+                            serde_json::from_slice::<&serde_json::value::RawValue>(&state.data)
+                        {
+                            return Err(StoreError::Deserialization(malformed.to_string()));
+                        }
+                        return Ok(ItemsLookup::NotArray(e.to_string()));
+                    }
+                    Err(e) => return Err(StoreError::Deserialization(e.to_string())),
+                };
+                StateItems::from_items(raw.iter().map(|r| r.get().as_bytes()), state.canonical)
+            }
         };
         let items = Arc::new(items);
 
@@ -1320,7 +1318,7 @@ impl StateManager {
         // Warm cache wins: O(1) and avoids even the head-record read.
         let cache_key = format!("{}:{}", branch_id.0, state_id);
         if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
-            return Ok(cached.get(index).map(|item| item.to_vec()));
+            return cached.get(index);
         }
         #[cfg(test)]
         self.run_test_hook("item lookup: cache missed");
@@ -1334,7 +1332,7 @@ impl StateManager {
 
         // Slow path: full materialization (result cached for later reads).
         match self.state_items_for_lookup(branch_id, state_id)? {
-            Some(items) => Ok(items.get(index).map(|item| item.to_vec())),
+            Some(items) => items.get(index),
             None => Ok(None),
         }
     }
@@ -1377,16 +1375,11 @@ impl StateManager {
             return Ok(vec![None; ordinals.len()]);
         };
         let exact = check.is_some_and(|check| check.exact);
-        let pick = |items: &StateItems| -> Vec<Option<Vec<u8>>> {
-            ordinals
-                .iter()
-                .map(|&i| items.get(i).map(|item| item.to_vec()))
-                .collect()
-        };
+        let pick = |items: &StateItems| ordinals.iter().map(|&i| items.get(i)).collect();
 
         let cache_key = format!("{}:{}", branch_id.0, state_id);
         if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
-            return Ok(pick(&cached));
+            return pick(&cached);
         }
         #[cfg(test)]
         self.run_test_hook("item lookup: cache missed");
@@ -1404,7 +1397,7 @@ impl StateManager {
         }
 
         match self.state_items_for_lookup(branch_id, state_id)? {
-            Some(items) => Ok(pick(&items)),
+            Some(items) => pick(&items),
             None => Ok(vec![None; ordinals.len()]),
         }
     }
@@ -1823,7 +1816,7 @@ impl StateManager {
         let at = head();
         if found.0 != at {
             let values = match self.get_state_items(branch_id, state_id) {
-                Ok(items) => items.unwrap_or_default().field_values(field_path, kind),
+                Ok(items) => items.unwrap_or_default().field_values(field_path, kind)?,
                 // The value isn't a list, or an item of it isn't JSON.
                 Err(StoreError::Deserialization(_)) => return Ok(None),
                 Err(error) => return Err(error),
@@ -3022,7 +3015,7 @@ mod tests {
 
         let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
         assert_eq!(items.len(), 1);
-        let parsed: serde_json::Value = serde_json::from_slice(&items[0]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&items.get(0).unwrap().unwrap()).unwrap();
         assert_eq!(parsed["id"], "a");
 
         // Append again — cached items must be invalidated by head_offset change
@@ -3040,16 +3033,44 @@ mod tests {
 
         let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
         assert_eq!(items.len(), 2);
-        let parsed: serde_json::Value = serde_json::from_slice(&items[1]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&items.get(1).unwrap().unwrap()).unwrap();
         assert_eq!(parsed["id"], "b");
 
         // Item bytes must reparse to exactly what the full state contains
         let full = manager.get_state(TEST_BRANCH, "items").unwrap().unwrap();
         let full_arr: Vec<serde_json::Value> = serde_json::from_slice(&full).unwrap();
         for (i, item) in items.iter().enumerate() {
-            let v: serde_json::Value = serde_json::from_slice(item).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&item.unwrap()).unwrap();
             assert_eq!(v, full_arr[i]);
         }
+    }
+
+    /// Only an item that was written since the list was read, or that the log
+    /// spells in another way than the value does, is in memory.
+    #[test]
+    fn a_list_read_from_the_log_holds_only_what_the_log_does_not() {
+        let (_dir, log, manager) = setup_test();
+        let mut prev = None;
+        let mut write = |operation: StateOperation| {
+            let offset = append_state_update(&log, "items", prev, operation.clone(), 1);
+            manager.record_update(TEST_BRANCH, "items", offset, &operation).unwrap();
+            prev = Some(offset);
+        };
+        let held = || manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap().held_bytes();
+        write(StateOperation::Snapshot(br#"[ {"a":1}, "b" ,3]"#.to_vec()));
+        assert_eq!(held(), 0);
+        manager.clear_cache();
+        write(StateOperation::AppendMany(vec![b"[4]".to_vec(), b"[ 5 ]".to_vec()]));
+        assert_eq!(held(), "[5]".len());
+        write(StateOperation::Append(b"\"six\"".to_vec()));
+        assert_eq!(held(), "[5]".len() + "\"six\"".len());
+        manager.clear_cache();
+        assert_eq!(held(), "[5]".len());
+        let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
+        assert_eq!(items.to_json(0, 9).unwrap(), br#"[{"a":1},"b",3,[4],[5],"six"]"#);
+        assert_eq!(items.to_json(1, 3).unwrap(), br#"["b",3]"#);
+        log.sync().unwrap();
+        assert_eq!(items.to_json(0, 9).unwrap(), br#"[{"a":1},"b",3,[4],[5],"six"]"#);
     }
 
     #[test]
@@ -3094,8 +3115,8 @@ mod tests {
 
         let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
         assert_eq!(items.len(), 2);
-        let v0: serde_json::Value = serde_json::from_slice(&items[0]).unwrap();
-        let v1: serde_json::Value = serde_json::from_slice(&items[1]).unwrap();
+        let v0: serde_json::Value = serde_json::from_slice(&items.get(0).unwrap().unwrap()).unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&items.get(1).unwrap().unwrap()).unwrap();
         assert_eq!(v0, serde_json::json!(0));
         assert_eq!(v1, serde_json::json!(3));
     }

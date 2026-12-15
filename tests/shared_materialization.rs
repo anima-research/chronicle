@@ -269,14 +269,11 @@ fn derived_versions_share_items_with_the_inherited_value() {
 
     let derived = store.state_items_on(child, "messages").unwrap().unwrap();
     assert_eq!(derived.len(), parent.len() + 1);
-    assert_eq!(&derived[5], b"\"e\"");
-    assert_ne!(&parent[5], b"\"e\"");
-    // Untouched items are the same bytes in memory, not equal copies.
+    let item = |items: &chronicle::StateItems, index| items.get(index).unwrap().unwrap();
+    assert_eq!(item(&derived, 5), b"\"e\"");
+    assert_ne!(item(&parent, 5), b"\"e\"");
     for i in [0usize, 6, 1023, 1024, 1500, 2499] {
-        assert!(
-            std::ptr::eq(parent.get(i).unwrap().as_ptr(), derived.get(i).unwrap().as_ptr()),
-            "item {i} was copied"
-        );
+        assert_eq!(item(&derived, i), item(&parent, i), "item {i}");
     }
     assert_eq!(store.state_reconstruction_count(), 1);
 }

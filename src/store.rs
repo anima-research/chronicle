@@ -2076,11 +2076,11 @@ impl Store {
         let start = offset.min(items.len());
         let end = offset.saturating_add(limit).min(items.len());
 
-        Ok(Some(StateManager::join_items(&items, start, end)))
+        Ok(Some(items.to_json(start, end)?))
     }
 
-    /// The items of an AppendLog state on the given branch, each as its raw
-    /// JSON bytes, without copying them: the returned value is the cached
+    /// The items of an AppendLog state on the given branch, which are read
+    /// from the log as they are asked for. The returned value is the cached
     /// one, shared with every other reader and with any other branch whose
     /// chain head for this state is at the same log offset.
     pub fn state_items_on(
