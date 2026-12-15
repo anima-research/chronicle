@@ -1016,8 +1016,9 @@ impl RecordLog {
 }
 
 /// Buffer size for whole-log passes; unbuffered, each of a record's dozen
-/// small reads was a syscall.
-const SCAN_BUFFER_BYTES: usize = 4 << 20;
+/// small reads was a syscall. Tiny in unit tests, so that refills fall
+/// inside records and their fields.
+const SCAN_BUFFER_BYTES: usize = if cfg!(test) { 61 } else { 4 << 20 };
 
 /// Counts bytes read, so a buffered pass knows each record's end offset.
 struct Counted<R> {
