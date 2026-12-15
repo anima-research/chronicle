@@ -178,9 +178,9 @@ pub(crate) fn materialize_operations_tagged(ops: Vec<StateOperation>) -> Result<
 
 /// Number of top-level elements of a JSON array or entries of a JSON object,
 /// counted without building a `Value` tree. `is_array` reports which it was.
-struct TopLevelLen {
-    len: usize,
-    is_array: bool,
+pub(crate) struct TopLevelLen {
+    pub(crate) len: usize,
+    pub(crate) is_array: bool,
 }
 
 impl<'de> serde::Deserialize<'de> for TopLevelLen {
@@ -217,23 +217,24 @@ impl<'de> serde::Deserialize<'de> for TopLevelLen {
     }
 }
 
-/// Length of a JSON array given as bytes, or `None` if `data` is not a
-/// well-formed JSON array. A boundary scan only: no `Value` tree is built, so
-/// counting a large snapshot costs a pass over its bytes and no allocation.
+/// The length of a JSON array or object given as bytes, or `None` if `data`
+/// is not a well-formed one. A boundary scan only: no `Value` tree is built,
+/// so counting a large snapshot costs passes over its bytes and no allocation.
+pub(crate) fn top_level_len(data: &[u8]) -> Option<TopLevelLen> {
+    // The scan steps over strings without checking that they are UTF-8, which
+    // a read of the items does.
+    serde_json::from_str(std::str::from_utf8(data).ok()?).ok()
+}
+
+/// `top_level_len` of an array; `None` for an object too.
 pub(crate) fn json_array_len(data: &[u8]) -> Option<usize> {
-    match serde_json::from_slice::<TopLevelLen>(data) {
-        Ok(t) if t.is_array => Some(t.len),
-        _ => None,
-    }
+    top_level_len(data).filter(|t| t.is_array).map(|t| t.len)
 }
 
 /// The item count a full `Snapshot` stamps on a chain head: array elements
 /// for array-shaped states, entries for map-shaped ones, 0 for anything else.
-/// Like `json_array_len`, it builds no `Value` tree.
 pub(crate) fn snapshot_item_count(data: &[u8]) -> usize {
-    serde_json::from_slice::<TopLevelLen>(data)
-        .map(|t| t.len)
-        .unwrap_or(0)
+    top_level_len(data).map_or(0, |t| t.len)
 }
 
 /// Item count of the array-shaped state that `materialize_operations(ops)`

@@ -698,10 +698,9 @@ impl StateManager {
                 head.has_non_append_since_snapshot = false; // Reset the flag
                 // Update item count from snapshot: array-shaped (AppendLog) states
                 // count elements, map-shaped (Tree) states count entries.
-                let array_len = super::operations::json_array_len(data);
-                counted_from_value = array_len.is_some();
-                head.item_count = array_len
-                    .unwrap_or_else(|| super::operations::snapshot_item_count(data));
+                let counted = super::operations::top_level_len(data);
+                counted_from_value = counted.as_ref().is_some_and(|value| value.is_array);
+                head.item_count = counted.map_or(0, |value| value.len);
                 head.item_count_at_last_full = head.item_count;
             }
             StateOperation::DeltaSnapshot(_) => {

@@ -1,5 +1,6 @@
 //! What a write holds in memory beyond the value it is given: the encoded
-//! record, and the log's copy of the bytes it hasn't synced yet.
+//! record, in a buffer up to twice its size, and the log's copy of the bytes
+//! it hasn't synced yet. So up to three times the value, and not a fourth.
 
 use chronicle::{
     RecordInput, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig,
@@ -81,7 +82,7 @@ fn a_whole_value_is_not_copied_for_subscribers_nobody_has() {
     let (record, peak) = peak_of(|| store.update_state("items", StateOperation::Set(value)));
     record.unwrap();
     println!("set of {size} bytes: peak {peak} bytes");
-    assert!(peak < size * 5 / 2, "a set of {size} bytes held {peak} more");
+    assert!(peak < size * 7 / 2, "a set of {size} bytes held {peak} more");
 }
 
 #[test]
@@ -96,7 +97,7 @@ fn a_snapshot_is_counted_without_a_tree_of_its_values() {
     record.unwrap();
     println!("snapshot of {size} bytes: peak {peak} bytes");
     assert_eq!(store.get_state_len("items").unwrap(), Some(200_000));
-    assert!(peak < size * 5 / 2, "a snapshot of {size} bytes held {peak} more");
+    assert!(peak < size * 7 / 2, "a snapshot of {size} bytes held {peak} more");
 }
 
 #[test]

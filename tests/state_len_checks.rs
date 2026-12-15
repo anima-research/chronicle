@@ -588,3 +588,50 @@ fn item_reads_under_a_stale_count_give_the_items_of_the_full_read_at_each_index(
         }
     }
 }
+
+#[test]
+fn a_snapshots_length_is_the_number_of_items_reads_of_it_find() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let lists: [&[&str]; 6] = [
+        &[],
+        &["1", "null", "{\"a\":[1,2]}"],
+        &[r#"",""#, r#""]""#, r#""\"""#, r#""\\""#],
+        &[r#""\ud800""#, "1"],
+        &["1e999", "1"],
+        &[&deep, "1"],
+    ];
+    for list in lists {
+        for separator in [",", " , "] {
+            let dir = TempDir::new().unwrap();
+            let store = create(&dir.path().join("store"));
+            register(&store, "s", append_log());
+            let text = format!("[{}]", list.join(separator));
+            store.update_state("s", StateOperation::Snapshot(text.clone().into_bytes())).unwrap();
+
+            let before = reads(&store);
+            assert_eq!(store.get_state_len("s").unwrap(), Some(list.len()), "{text}");
+            assert_eq!(reads(&store), before, "{text}: the write counted it");
+            for (index, item) in list.iter().enumerate() {
+                let read = store.get_state_item("s", index).unwrap();
+                assert_eq!(read.as_deref(), Some(item.as_bytes()), "{text}: item {index}");
+            }
+            assert_eq!(store.get_state_item("s", list.len()).unwrap(), None, "{text}: past the end");
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_whose_items_dont_read_has_none_to_edit() {
+    for bytes in [&b"[\"\xff\"]"[..], b"[1, 2", b"[1] 2"] {
+        let dir = TempDir::new().unwrap();
+        let store = create(&dir.path().join("store"));
+        register(&store, "s", append_log());
+        store.update_state("s", StateOperation::Snapshot(bytes.to_vec())).unwrap();
+
+        assert_eq!(store.get_state_len("s").unwrap(), Some(0), "{bytes:?}");
+        assert!(matches!(store.get_state_item("s", 0), Err(StoreError::Deserialization(_)) | Ok(None)), "{bytes:?}");
+        let edit = store.update_state("s", StateOperation::Edit { index: 0, new_value: b"3".to_vec() });
+        assert!(matches!(edit, Err(StoreError::InvalidOperation(_))), "{bytes:?}: {edit:?}");
+        assert_eq!(store.get_state("s").unwrap().as_deref(), Some(bytes), "{bytes:?}: still readable as it was written");
+    }
+}
