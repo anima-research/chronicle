@@ -25,7 +25,8 @@ pub struct StoreConfig {
     /// Base path for the store.
     pub path: PathBuf,
 
-    /// Blob cache size (number of blobs).
+    /// The most blobs kept in memory once read. Their content together takes
+    /// at most 64 MiB, however many this allows.
     pub blob_cache_size: usize,
 
     /// Whether to create the store if it doesn't exist.

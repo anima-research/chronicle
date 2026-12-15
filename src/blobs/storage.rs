@@ -50,6 +50,40 @@ struct CachedBlob {
     content_type: String,
 }
 
+/// The most bytes of content the cache holds.
+const MAX_CACHED_BYTES: usize = 64 << 20;
+
+/// The blobs read most recently: as many as the store asks for, while their
+/// content fits in `MAX_CACHED_BYTES`.
+struct BlobCache {
+    blobs: LruCache<Hash, CachedBlob>,
+    /// The content of `blobs` together.
+    bytes: usize,
+}
+
+impl BlobCache {
+    /// Keep a blob, unless its content alone is over the limit.
+    fn put(&mut self, hash: Hash, blob: CachedBlob) {
+        if blob.content.len() > MAX_CACHED_BYTES {
+            return;
+        }
+        self.bytes += blob.content.len();
+        if let Some((_, gone)) = self.blobs.push(hash, blob) {
+            self.bytes -= gone.content.len();
+        }
+        while self.bytes > MAX_CACHED_BYTES {
+            let Some((_, gone)) = self.blobs.pop_lru() else { break };
+            self.bytes -= gone.content.len();
+        }
+    }
+
+    fn remove(&mut self, hash: &Hash) {
+        if let Some(blob) = self.blobs.pop(hash) {
+            self.bytes -= blob.content.len();
+        }
+    }
+}
+
 struct ChunkList {
     content_type: String,
     len: u64,
@@ -82,7 +116,7 @@ pub struct BlobStorage {
 
     /// LRU cache for recently accessed blobs. It holds only blobs this
     /// storage read from a whole file.
-    cache: Mutex<LruCache<Hash, CachedBlob>>,
+    cache: Mutex<BlobCache>,
 
     known: Mutex<HashMap<Hash, u64>>,
 
@@ -105,7 +139,7 @@ impl BlobStorage {
 
         Ok(Self {
             path,
-            cache: Mutex::new(LruCache::new(cache_size)),
+            cache: Mutex::new(BlobCache { blobs: LruCache::new(cache_size), bytes: 0 }),
             known: Mutex::new(HashMap::new()),
             entry_synced: AtomicBool::new(false),
             shards: (0..=u8::MAX)
@@ -209,7 +243,7 @@ impl BlobStorage {
         }
         let content_len = (content.len() as u64).to_le_bytes();
         let checksum = crc32fast::hash(content).to_le_bytes();
-        self.cache.lock().pop(&hash);
+        self.cache.lock().remove(&hash);
         self.write(
             &hash,
             &blob_path,
@@ -294,7 +328,7 @@ impl BlobStorage {
         hasher.update(content_type.as_bytes());
         hasher.update(&list);
         let checksum = hasher.finalize().to_le_bytes();
-        self.cache.lock().pop(&hash);
+        self.cache.lock().remove(&hash);
         self.write(
             &hash,
             &blob_path,
@@ -587,7 +621,7 @@ impl BlobStorage {
     }
 
     fn read_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
-        if let Some(cached) = self.cache.lock().get(hash).cloned() {
+        if let Some(cached) = self.cache.lock().blobs.get(hash).cloned() {
             return Ok(Some(Blob {
                 hash: *hash,
                 content: cached.content,
@@ -649,7 +683,7 @@ impl BlobStorage {
 
     fn chunk_content(&self, chunk: &Hash, cached: bool) -> Result<Vec<u8>> {
         if cached {
-            if let Some(hit) = self.cache.lock().get(chunk) {
+            if let Some(hit) = self.cache.lock().blobs.get(chunk) {
                 return Ok(hit.content.clone());
             }
         }
@@ -840,7 +874,7 @@ impl BlobStorage {
     /// something is at its name, through a link to its target. Nothing is
     /// read, so this doesn't say the blob is whole.
     pub fn exists(&self, hash: &Hash) -> bool {
-        if self.cache.lock().contains(hash) {
+        if self.cache.lock().blobs.contains(hash) {
             return true;
         }
         self.blob_path(hash).exists()
@@ -850,7 +884,7 @@ impl BlobStorage {
     /// names is a blob of its own: deleting it leaves that blob unreadable
     /// until the same content is stored again.
     pub fn delete(&self, hash: &Hash) -> Result<bool> {
-        self.cache.lock().pop(hash);
+        self.cache.lock().remove(hash);
         self.known.lock().remove(hash);
 
         let blob_path = self.blob_path(hash);
@@ -2395,6 +2429,26 @@ mod tests {
             before,
             "the identical list was rewritten"
         );
+    }
+
+    #[test]
+    fn the_cache_keeps_the_latest_blobs_that_fit() {
+        let dir = TempDir::new().unwrap();
+        let storage = reopened(&dir);
+        let store = |byte: u8, len: usize| storage.store(&vec![byte; len], "a/a").unwrap();
+        let read = |hash: &Hash| storage.get(hash).unwrap().unwrap().content.len();
+        let third = MAX_CACHED_BYTES / 3 + 1;
+        let blobs = [store(1, third), store(2, third), store(3, third)];
+        let too_large = store(4, MAX_CACHED_BYTES + 1);
+        assert_eq!(blobs.iter().map(read).collect::<Vec<_>>(), [third; 3]);
+        assert_eq!(read(&too_large), MAX_CACHED_BYTES + 1);
+
+        let cached = |hash: &Hash| storage.cache.lock().blobs.contains(hash);
+        assert!(!cached(&blobs[0]) && !cached(&too_large));
+        assert!(cached(&blobs[1]) && cached(&blobs[2]));
+        assert_eq!(storage.cache.lock().bytes, 2 * third);
+        storage.delete(&blobs[1]).unwrap();
+        assert_eq!(storage.cache.lock().bytes, third);
     }
 
     #[test]
