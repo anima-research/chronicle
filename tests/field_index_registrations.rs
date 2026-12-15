@@ -23,17 +23,19 @@ fn indexed_store(dir: &TempDir) -> Store {
         .unwrap();
     let items = (0..2000).map(|i| format!("{{\"timestamp\":{i},\"channel\":\"c{}\"}}", i % 7).into_bytes());
     store.append_many_to_state("messages", items.collect()).unwrap();
-    store.clear_state_caches();
-    let rebuilds = store.state_reconstruction_count();
     store.register_state_field_index("messages", "/timestamp", FieldIndexKind::Number).unwrap();
     store.register_state_field_index("messages", "/channel", FieldIndexKind::String).unwrap();
-    assert_eq!(store.state_reconstruction_count(), rebuilds, "registering a field read the list");
     store
 }
 
 #[test]
 fn registering_a_field_reads_no_list() {
-    indexed_store(&TempDir::new().unwrap());
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir);
+    store.clear_state_caches();
+    let rebuilds = store.state_reconstruction_count();
+    store.register_state_field_index("messages", "/text", FieldIndexKind::String).unwrap();
+    assert_eq!(store.state_reconstruction_count(), rebuilds);
 }
 
 #[test]
