@@ -2467,8 +2467,8 @@ impl JsStore {
     /// branch's index costs memory proportional to the slot's length.
     ///
     /// Unlike `registerState`, this doesn't checkpoint before returning: an
-    /// index is derived from its state, so a crash before the next `sync()`
-    /// loses only the index. Queries then return `null`, the cue to call
+    /// index is derived from its state, so a crash before the next save
+    /// (see `sync()`) loses only the index. Queries then return `null`, the cue to call
     /// this again.
     #[napi]
     pub fn register_state_field_index(

@@ -1983,8 +1983,8 @@ impl Store {
     /// batched append does, and the head keeps that count: a count that a
     /// release before 0.5.0 stored, one that a `DeltaSnapshot` the caller
     /// wrote left, and one on a branch an earlier release damaged can be
-    /// off. The store saves its checks at each sync, in `state.bin`, so a
-    /// list counted before a sync isn't counted again after an open, unless a
+    /// off. The store saves its checks with `state.bin`, so a
+    /// list counted before a save isn't counted again after an open, unless a
     /// later write left its head unchecked. A value that
     /// doesn't materialize as a JSON array has no items to count, and the
     /// stored count is returned. An error reading the log for the count (an
@@ -3599,10 +3599,11 @@ impl Store {
         // Deleted branches are now gone from branches.bin, so their chain
         // heads can go too (see `StateManager::retire_branch` for why not
         // before). They drop out of state.bin at the next sync.
-        self.state.purge_retired_branches();
+        let purged = self.state.purge_retired_branches();
         write.checkpoint_required = false;
         let saved = self.state.checkpoint_len();
-        write.checkpoint_due = if saved > MIN_AMORTIZED_CHECKPOINT { self.log.size() + saved } else { 0 };
+        write.checkpoint_due =
+            if purged == 0 && saved > MIN_AMORTIZED_CHECKPOINT { self.log.size() + saved } else { 0 };
         match write.pending_branch_event.take() {
             Some(BranchEvent::Created { branch, parent }) => {
                 self.subscriptions.broadcast_branch_created(&branch, parent)

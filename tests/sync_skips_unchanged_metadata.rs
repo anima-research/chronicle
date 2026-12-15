@@ -5,7 +5,8 @@
 //! a 12 MB state index) that was 27% of the host's main thread, though almost
 //! every sync wrote neither file. These tests pin what a skipped encode may
 //! never cost: a change that isn't saved, or a file someone else replaced or
-//! removed that isn't written again.
+//! removed that isn't written again. Past 1 MiB, a sync also skips changed
+//! files until the log has grown by their size (see the test of that).
 
 use chronicle::{
     FieldIndexKind, RecordInput, StateOperation, StateRegistration, StateStrategy, Store,
@@ -259,6 +260,12 @@ fn a_large_checkpoint_is_saved_as_the_log_grows_not_at_each_sync() {
     append_one(&store, items + 20);
     store.checkpoint().unwrap();
     assert_eq!(store.checkpoint_encode_count(), grown + 2, "checkpoint() saves them at once");
+
+    store.create_branch("side", None).unwrap();
+    store.delete_branch("side").unwrap();
+    let deleted = store.checkpoint_encode_count();
+    store.sync().unwrap();
+    assert!(store.checkpoint_encode_count() > deleted, "a deleted branch's heads leave state.bin");
 }
 
 /// Not a check: prints what a sync costs on a large indexed slot, with
