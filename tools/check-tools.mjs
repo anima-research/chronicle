@@ -431,6 +431,22 @@ try {
   const builtStatuses = scanIsClean(built, 'the built store', ['files']);
   exitsZero('unchunk-blobs.py', built);
 
+  const pieces = join(scratch, 'pieces');
+  const writer = JsStore.create({ path: pieces });
+  writer.registerState({ id: 'messages', strategy: 'append_log' });
+  const list = Array.from({ length: 200 }, (_, n) => ({ n, text: `item ${n * 7919}` }));
+  for (let n = 0; n < 3; n++) {
+    list[n].edited = true;
+    writer.setStateJson('messages', list);
+  }
+  writer.appendToStateJson('messages', { last: true });
+  writer.close();
+  assert.equal(readFileSync(join(pieces, 'MANIFEST'))[5], 2, 'the premise: the store holds a value in pieces');
+  assert.match(exitsZero('chain-report.py', join(pieces, 'records.log')).out, /^chain0: ops=4 appends=1 /m);
+  const [chain] = JSON.parse(exitsZero('scan-delta-poison.py', pieces, '--json').out).chains;
+  assert.ok(chain.ops === 4 && !chain.error, `scan-delta-poison.py on values in pieces: ${JSON.stringify(chain)}`);
+  console.log('ok: chain-report.py and scan-delta-poison.py read values stored in pieces');
+
   const index = readFileSync(join(built, 'state.bin'));
   const rebuild = python([join(tools, 'rebuild-state-index.py'), built]);
   assert.equal(rebuild.status, 2, `rebuild-state-index.py exited ${rebuild.status}:\n${rebuild.out}${rebuild.err}`);
@@ -660,9 +676,9 @@ console.error('peak ' + readFileSync('/proc/self/status', 'utf8').match(/VmHWM:\
         return Number(run.stderr.match(/peak (\d+)/)[1]) * 1024;
       };
       const large = writeStore('memory-large', 100 << 10);
-      const log = statSync(join(large, 'records.log')).size;
+      const values = 3000 * (100 << 10);
       const grown = peak(large) - peak(writeStore('memory-small', 16));
-      assert.ok(grown < log / 2, `state-digests.mjs should hold one read at a time: on a log of ${Math.round(log / 2 ** 20)} MB its peak memory grew ${Math.round(grown / 2 ** 20)} MB over a small store's`);
+      assert.ok(grown < values / 2, `state-digests.mjs should hold one read at a time: on ${Math.round(values / 2 ** 20)} MB of values its peak memory grew ${Math.round(grown / 2 ** 20)} MB over a small store's`);
       rmSync(large, { recursive: true });
       console.log(`ok: state-digests.mjs on a log of ${Math.round(log / 2 ** 20)} MB peaks ${Math.round(grown / 2 ** 20)} MB above its peak on a small store`);
     },

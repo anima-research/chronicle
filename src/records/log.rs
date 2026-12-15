@@ -1,5 +1,6 @@
 //! Append-only record log.
 
+use super::pieces::{self, Run};
 use crate::error::{Result, StoreError};
 use crate::types::{BranchId, PayloadEncoding, Record, RecordId, RecordInput, Sequence, Timestamp};
 use parking_lot::{Mutex, RwLock};
@@ -13,6 +14,10 @@ const LOG_MAGIC: &[u8; 4] = b"REC\0";
 
 /// Current log format version.
 const LOG_VERSION: u8 = 1;
+
+/// Record flag: the payload is stored in pieces (see `pieces`). The record's
+/// checksum covers the stored bytes, and the pieces hold the payload's own.
+const FLAG_PIECES: u8 = 1;
 
 #[cfg(test)]
 thread_local! {
@@ -68,6 +73,8 @@ struct ScanResult {
     /// against the durable log (a stale `branches.bin` or a torn tail can leave
     /// the persisted head disagreeing with what the log actually holds).
     branch_max_seq: HashMap<BranchId, Sequence>,
+    /// Whether a record's payload is stored in pieces.
+    holds_pieces: bool,
 }
 
 /// Append-only record log.
@@ -128,6 +135,9 @@ pub struct RecordLog {
 
     /// If a torn tail was recovered on open, what was dropped. `None` otherwise.
     recovery: Option<RecoveryReport>,
+
+    /// Whether the open scan met a payload stored in pieces.
+    holds_pieces: bool,
 }
 
 struct Unsynced {
@@ -206,7 +216,7 @@ impl RecordLog {
         // Validate the log and determine the next record ID. Recovers a torn
         // tail record (crash mid-append) by truncating to the last valid
         // record; fails on mid-log corruption.
-        let (next_id, file_size, branch_max_seq, recovery) = if file_size > 0 {
+        let (next_id, file_size, branch_max_seq, recovery, holds_pieces) = if file_size > 0 {
             let scan = Self::scan_log(&mut file, &path, file_size)?;
             let recovery = if scan.valid_len < file_size {
                 let dropped = file_size - scan.valid_len;
@@ -232,9 +242,9 @@ impl RecordLog {
             } else {
                 None
             };
-            (scan.max_id + 1, scan.valid_len, scan.branch_max_seq, recovery)
+            (scan.max_id + 1, scan.valid_len, scan.branch_max_seq, recovery, scan.holds_pieces)
         } else {
-            (1, 0, HashMap::new(), None)
+            (1, 0, HashMap::new(), None, false)
         };
 
         Self::fsync_at_open(&file).map_err(|error| {
@@ -276,7 +286,13 @@ impl RecordLog {
             read_failures: Mutex::new(0),
             branch_max_seq,
             recovery,
+            holds_pieces,
         })
+    }
+
+    /// Whether the log held a payload stored in pieces when it was opened.
+    pub(crate) fn holds_pieces(&self) -> bool {
+        self.holds_pieces
     }
 
     /// Highest sequence observed per branch during the open scan.
@@ -317,6 +333,18 @@ impl RecordLog {
         branch: BranchId,
         sequence: Sequence,
     ) -> Result<(Record, u64)> {
+        self.append_as(input, branch, sequence, None)
+    }
+
+    /// `append`, storing the payload as `pieces` where they are given
+    /// (`pieces::split`). The record returned holds the whole payload.
+    pub(crate) fn append_as(
+        &self,
+        input: RecordInput,
+        branch: BranchId,
+        sequence: Sequence,
+        pieces: Option<Vec<u8>>,
+    ) -> Result<(Record, u64)> {
         let mut file = self.file.write();
         self.refuse_while_lost()?;
 
@@ -343,12 +371,14 @@ impl RecordLog {
         let (new_size, kept) = {
             let mut unsynced = self.unsynced.lock();
             let start = unsynced.bytes.len();
-            let needed = start + Self::encoded_len(&record);
+            let stored = pieces.as_ref().unwrap_or(&record.payload);
+            let needed = start + Self::encoded_len(&record, stored);
             if needed > unsynced.bytes.capacity() {
                 let doubled = (unsynced.bytes.capacity() * 2).min(self.sync_bytes);
                 unsynced.bytes.reserve_exact(needed.max(doubled) - start);
             }
-            Self::encode_record_into(&record, &mut unsynced.bytes);
+            let flags = if pieces.is_some() { FLAG_PIECES } else { 0 };
+            Self::encode_record_into(&record, stored, flags, &mut unsynced.bytes);
             let written = self.write_failure().and_then(|()| {
                 file.seek(SeekFrom::Start(offset))?;
                 file.write_all(&unsynced.bytes[start..])
@@ -554,7 +584,77 @@ impl RecordLog {
             .collect()
     }
 
+    /// The record at `offset`, and where the log holds its payload's bytes, in
+    /// order.
+    pub(crate) fn read_with_runs(&self, offset: u64) -> Result<(Record, Vec<Run>)> {
+        let mut file = self.file.write();
+        let (mut record, flags, _) = self.read_stored(&mut file, offset)?;
+        let runs = if flags & FLAG_PIECES != 0 {
+            self.assemble(&mut file, &mut record, offset)?
+        } else {
+            vec![Run { offset: Self::payload_offset(&record, offset), len: record.payload.len() }]
+        };
+        Ok((record, runs))
+    }
+
+    fn payload_offset(record: &Record, offset: u64) -> u64 {
+        offset + (LOG_MAGIC.len() + 2 + 4 * 8 + 2 + record.record_type.len() + 1 + 4) as u64
+    }
+
+    /// Put the whole payload in place of the pieces that `record`, read at
+    /// `offset`, was stored in.
+    fn assemble(&self, file: &mut File, record: &mut Record, offset: u64) -> Result<Vec<Run>> {
+        let at = Self::payload_offset(record, offset);
+        let runs = pieces::runs(&record.payload, at)?;
+        let mut payload = Vec::with_capacity(runs.iter().map(|run| run.len).sum());
+        for run in &runs {
+            match run.offset.checked_sub(at) {
+                Some(own) => {
+                    let own = own as usize;
+                    payload.extend_from_slice(&record.payload[own..own + run.len]);
+                }
+                None => {
+                    let start = payload.len();
+                    payload.resize(start + run.len, 0);
+                    self.read_range(file, run.offset, &mut payload[start..])?;
+                }
+            }
+        }
+        pieces::check(&record.payload, &payload)?;
+        record.payload = payload;
+        Ok(runs)
+    }
+
+    /// Fill `bytes` from inside the record that holds `offset`.
+    fn read_range(&self, file: &mut File, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        let unsynced = self.unsynced.lock();
+        match offset.checked_sub(unsynced.synced_len) {
+            Some(start) => {
+                let kept = usize::try_from(start)
+                    .ok()
+                    .and_then(|start| unsynced.bytes.get(start..start + bytes.len()))
+                    .ok_or_else(|| std::io::Error::from(ErrorKind::UnexpectedEof))?;
+                bytes.copy_from_slice(kept);
+            }
+            None => {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
     fn read_one(&self, file: &mut File, offset: u64) -> Result<(Record, u64)> {
+        let (mut record, flags, end) = self.read_stored(file, offset)?;
+        if flags & FLAG_PIECES != 0 {
+            self.assemble(file, &mut record, offset)?;
+        }
+        Ok((record, end))
+    }
+
+    /// A record with its payload as the log stores it, its flags, and where it
+    /// ends.
+    fn read_stored(&self, file: &mut File, offset: u64) -> Result<(Record, u8, u64)> {
         {
             let unsynced = self.unsynced.lock();
             if let Some(start) = offset.checked_sub(unsynced.synced_len) {
@@ -563,13 +663,13 @@ impl RecordLog {
                     .and_then(|start| unsynced.bytes.get(start..))
                     .unwrap_or_default();
                 let mut reader = std::io::Cursor::new(kept);
-                let record = Self::read_record_inner(&mut reader, None)?;
-                return Ok((record, offset + reader.position()));
+                let (record, flags) = Self::read_record_inner(&mut reader, None)?;
+                return Ok((record, flags, offset + reader.position()));
             }
         }
         file.seek(SeekFrom::Start(offset))?;
-        let record = Self::read_record(file)?;
-        Ok((record, file.stream_position()?))
+        let (record, flags) = Self::read_record(file)?;
+        Ok((record, flags, file.stream_position()?))
     }
 
     /// Iterate all records from the beginning.
@@ -584,7 +684,14 @@ impl RecordLog {
             log: self,
             offset,
             end: *self.file_size.read(),
+            stored: false,
         }
+    }
+
+    /// `iter`, with each payload as the log stores it, which for one in pieces
+    /// isn't the payload `read_at` gives.
+    pub(crate) fn iter_stored(&self) -> RecordIterator<'_> {
+        RecordIterator { stored: true, ..self.iter() }
     }
 
     /// Get current file size.
@@ -592,7 +699,7 @@ impl RecordLog {
         *self.file_size.read()
     }
 
-    fn encoded_len(record: &Record) -> usize {
+    fn encoded_len(record: &Record, stored: &[u8]) -> usize {
         LOG_MAGIC.len()
             + 2
             + 4 * 8
@@ -600,7 +707,7 @@ impl RecordLog {
             + record.record_type.len()
             + 1
             + 4
-            + record.payload.len()
+            + stored.len()
             + 2
             + 8 * record.caused_by.len()
             + 2
@@ -608,7 +715,9 @@ impl RecordLog {
             + 4
     }
 
-    fn encode_record_into(record: &Record, bytes: &mut Vec<u8>) {
+    /// `stored` is the payload as the log keeps it, which `flags` tells how to
+    /// read.
+    fn encode_record_into(record: &Record, stored: &[u8], flags: u8, bytes: &mut Vec<u8>) {
         let start = bytes.len();
 
         // Magic
@@ -617,8 +726,8 @@ impl RecordLog {
         // Version
         bytes.push(LOG_VERSION);
 
-        // Flags (reserved)
-        bytes.push(0u8);
+        // Flags
+        bytes.push(flags);
 
         // Record ID
         bytes.extend_from_slice(&record.id.0.to_le_bytes());
@@ -646,8 +755,8 @@ impl RecordLog {
         bytes.push(encoding_byte);
 
         // Payload
-        bytes.extend_from_slice(&(record.payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&record.payload);
+        bytes.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(stored);
 
         // Caused by
         bytes.extend_from_slice(&(record.caused_by.len() as u16).to_le_bytes());
@@ -663,17 +772,17 @@ impl RecordLog {
 
         // Checksum of entire record (excluding checksum itself)
         // For simplicity, we'll compute checksum of payload only
-        let checksum = crc32fast::hash(&record.payload);
+        let checksum = crc32fast::hash(stored);
         bytes.extend_from_slice(&checksum.to_le_bytes());
 
-        debug_assert_eq!(bytes.len() - start, Self::encoded_len(record));
+        debug_assert_eq!(bytes.len() - start, Self::encoded_len(record, stored));
     }
 
     /// Read a record from the file at current position.
     ///
     /// Hot path: trusts the framed length fields. Only call this on offsets
     /// known to be valid record boundaries.
-    fn read_record(file: &mut File) -> Result<Record> {
+    fn read_record(file: &mut File) -> Result<(Record, u8)> {
         Self::read_record_inner(file, None)
     }
 
@@ -684,14 +793,15 @@ impl RecordLog {
     /// possibly-torn or garbage bytes: a corrupt `payload_len` of `0xFFFFFFFF`
     /// would otherwise request a 4 GiB allocation and OOM-kill the process
     /// mid-recovery (fatal inside a memory-cgroup'd container).
-    fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
+    fn read_record_bounded(file: &mut File, remaining: u64) -> Result<(Record, u8)> {
         Self::read_record_inner(file, Some(remaining))
     }
 
     /// Shared record decoder. When `bound` is `Some(remaining)`, any length
     /// field larger than `remaining` is rejected as `InvalidFormat` before
-    /// allocation.
-    fn read_record_inner<R: Read>(file: &mut R, bound: Option<u64>) -> Result<Record> {
+    /// allocation. The payload is as the log stores it, and the flags come
+    /// with it.
+    fn read_record_inner<R: Read>(file: &mut R, bound: Option<u64>) -> Result<(Record, u8)> {
         #[cfg(test)]
         RECORD_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 
@@ -713,8 +823,8 @@ impl RecordLog {
         }
 
         // Flags
-        let mut _flags = [0u8; 1];
-        file.read_exact(&mut _flags)?;
+        let mut flags = [0u8; 1];
+        file.read_exact(&mut flags)?;
 
         // Record ID
         let mut id_bytes = [0u8; 8];
@@ -812,7 +922,7 @@ impl RecordLog {
             });
         }
 
-        Ok(Record {
+        let record = Record {
             id,
             sequence,
             branch,
@@ -822,7 +932,8 @@ impl RecordLog {
             encoding,
             caused_by,
             linked_to,
-        })
+        };
+        Ok((record, flags[0]))
     }
 
     /// Validate the log from the beginning, returning a [`ScanResult`].
@@ -844,12 +955,14 @@ impl RecordLog {
         let mut valid_len = 0u64;
         let mut valid_records = 0u64;
         let mut branch_max_seq: HashMap<BranchId, Sequence> = HashMap::new();
+        let mut holds_pieces = false;
 
         while valid_len < file_size {
             file.seek(SeekFrom::Start(valid_len))?;
             let remaining = file_size - valid_len;
             match Self::read_record_bounded(file, remaining) {
-                Ok(record) => {
+                Ok((record, flags)) => {
+                    holds_pieces |= flags & FLAG_PIECES != 0;
                     max_id = max_id.max(record.id.0);
                     let entry = branch_max_seq
                         .entry(record.branch)
@@ -898,6 +1011,7 @@ impl RecordLog {
             valid_len,
             valid_records,
             branch_max_seq,
+            holds_pieces,
         })
     }
 
@@ -939,7 +1053,7 @@ impl RecordLog {
                         let candidate = pos + i as u64;
                         file.seek(SeekFrom::Start(candidate))?;
                         match Self::read_record_bounded(file, file_size - candidate) {
-                            Ok(rec) => {
+                            Ok((rec, _)) => {
                                 if rec.id.0 > max_id {
                                     return Ok(true);
                                 }
@@ -985,6 +1099,7 @@ pub struct RecordIterator<'a> {
     log: &'a RecordLog,
     offset: u64,
     end: u64,
+    stored: bool,
 }
 
 impl<'a> Iterator for RecordIterator<'a> {
@@ -1002,7 +1117,11 @@ impl<'a> Iterator for RecordIterator<'a> {
         let current_offset = self.offset;
         let read = {
             let mut file = self.log.file.write();
-            self.log.read_one(&mut file, current_offset)
+            if self.stored {
+                self.log.read_stored(&mut file, current_offset).map(|(record, _, end)| (record, end))
+            } else {
+                self.log.read_one(&mut file, current_offset)
+            }
         };
         match read {
             Ok((record, next_offset)) => {

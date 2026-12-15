@@ -5,6 +5,7 @@
 
 mod log;
 mod index;
+pub(crate) mod pieces;
 
 pub use log::{RecordLog, RecoveryReport};
 #[cfg(test)]

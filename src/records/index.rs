@@ -61,7 +61,8 @@ impl RecordIndex {
     }
 
     /// Visit records during the existing startup scan, so state recovery does
-    /// not need another full pass over the log.
+    /// not need another full pass over the log. A visited record's payload is
+    /// as the log stores it (`RecordLog::iter_stored`).
     pub(crate) fn rebuild_from_log_with(
         path: impl AsRef<Path>,
         log: &RecordLog,
@@ -70,7 +71,7 @@ impl RecordIndex {
         let index = Self::new(path)?;
 
         // Iterate through all records in the log
-        for result in log.iter() {
+        for result in log.iter_stored() {
             let (offset, record) = result?;
             visit(offset, &record)?;
 

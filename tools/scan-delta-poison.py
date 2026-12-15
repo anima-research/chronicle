@@ -32,7 +32,7 @@ Exit codes: 0 = all clean, 1 = poisoned chain(s) found, 2 = usage/IO error, a re
 fails its checksum, or a kind of operation it doesn't read (chronicle_payload.READ).
 """
 import sys, os, struct, json, datetime
-from chronicle_payload import read_update, require_checksum, require_read, say_skipped
+from chronicle_payload import read_update, require_checksum, require_read, say_skipped, whole_payload
 
 RAW_OPS = ("Append", "AppendMany", "Set", "Edit", "Redact", "Delta")
 NON_APPEND_RAW = ("Set", "Edit", "Redact", "Delta")
@@ -57,7 +57,7 @@ def parse_log(path, skipped):
             try:
                 if need(4) != b"REC\0":
                     break
-                need(2)
+                flags = need(2)[1]
                 rid, seq, br, ts = struct.unpack("<QQQq", need(32))
                 tlen = struct.unpack("<H", need(2))[0]
                 rtype = need(tlen).decode()
@@ -72,6 +72,7 @@ def parse_log(path, skipped):
             except EOFError:
                 break  # torn tail on a live store - scan what is durable
             require_checksum(payload, checksum, start, "scan-delta-poison.py")
+            payload = whole_payload(f, flags, payload, start, "scan-delta-poison.py")
             if rtype != "state_update":
                 continue
             upd, kind = read_update(enc, payload, start, skipped)

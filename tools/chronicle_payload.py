@@ -28,6 +28,19 @@ def read_update(enc, payload, offset, skipped):
         return None, None
     return update, kind
 
+def whole_payload(f, flags, stored, offset, tool):
+    # A record whose flags hold 1 keeps its payload in pieces (src/records/pieces.rs).
+    if not flags & 1: return stored
+    back = f.tell(); length, checksum = struct.unpack_from('<II', stored); at = 8; payload = bytearray()
+    while at < len(stored):
+        start, copied, inserted = struct.unpack_from('<QII', stored, at); at += 16 + inserted
+        f.seek(start); payload += f.read(copied) + stored[at - inserted:at]
+    f.seek(back)
+    if len(payload) != length or zlib.crc32(payload) & 0xffffffff != checksum:
+        stop(tool, f"the record at offset {offset} of records.log takes bytes from earlier records that don't match its "
+                   "checksum")
+    return bytes(payload)
+
 def say_skipped(skipped, tool):
     if skipped:
         print(f"{tool}: skipped {len(skipped)} record(s) typed state_update that don't decode as state updates, the "

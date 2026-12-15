@@ -3,6 +3,7 @@
 use crate::blobs::BlobStorage;
 use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
+use crate::records::pieces::{self, Run};
 use crate::records::{RecordIndex, RecordLog, RecoveryReport};
 use crate::state::{ItemCount, StateManager, StateSelection};
 use crate::subscriptions::{SubscriptionConfig, SubscriptionHandle, SubscriptionId, SubscriptionManager};
@@ -108,8 +109,19 @@ const STORE_VERSION_FEATURES: u8 = 2;
 /// in the MANIFEST before the first one is written.
 const FEATURE_APPEND_MANY: u64 = 1 << 0;
 
+/// Format feature: the log holds payloads stored in pieces of earlier records
+/// (`records/pieces.rs`). Set in the MANIFEST before the first one is written.
+const FEATURE_PIECES: u64 = 1 << 1;
+
 /// Every format feature this build reads.
-const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY;
+const KNOWN_FEATURES: u64 = FEATURE_APPEND_MANY | FEATURE_PIECES;
+
+/// A whole value smaller than this is always stored whole.
+const PIECES_MIN_BYTES: usize = 4096;
+
+/// How many of a state's newest updates are searched for the last whole value,
+/// for the next one to take pieces from.
+const PIECES_LOOKBACK: usize = 1000;
 
 /// The length of a MANIFEST's header, the magic and the version byte, which
 /// every MANIFEST holds.
@@ -558,7 +570,7 @@ impl Store {
         let mut first_undecodable = None;
         let mut on_missing_branches = 0u64;
         // Format features the replayed tail's operations need.
-        let mut replayed_features = 0u64;
+        let mut replayed_features = if log.holds_pieces() { FEATURE_PIECES } else { 0 };
         let index = RecordIndex::rebuild_from_log_with(
             config.path.join("records.idx"),
             &log,
@@ -572,7 +584,7 @@ impl Store {
                 // Earlier releases let any append use this type, so a record
                 // may not be a state update at all, whatever branch it names.
                 // It stays in the log as an ordinary record.
-                let Ok(update) = StateUpdateRecord::decode(record) else {
+                let Ok(update) = StateUpdateRecord::decode(&log.read_at(offset)?) else {
                     undecodable += 1;
                     first_undecodable.get_or_insert(offset);
                     return Ok(());
@@ -636,7 +648,8 @@ impl Store {
         // The MANIFEST names a feature before the first record that needs it
         // is written, so this finds nothing missing unless that rewrite was
         // lost, as a power loss can lose a rename that wasn't synced. The
-        // tail past the checkpoint is all this sees; it marks the store
+        // tail past the checkpoint is all this sees, but for payloads in
+        // pieces, which the log's own scan finds anywhere; it marks the store
         // again so an older build still refuses it. A mark lost once the
         // batch is behind the checkpoint isn't found here, which is why
         // create never writes over an existing MANIFEST.
@@ -1493,7 +1506,8 @@ impl Store {
         self.retry_metadata_checkpoint(&mut write)?;
 
         let branch = self.branch_by_id(branch_id)?;
-        let prev_update_offset = self.state.get_head(branch.id, state_id).map(|h| h.head_offset);
+        let head = self.state.get_head(branch.id, state_id);
+        let prev_update_offset = head.as_ref().map(|h| h.head_offset);
         let next_seq = branch.head.next();
         // `peek_next_id` is only valid while `write_lock` is held — nothing
         // else can `log.append` between here and the call below.
@@ -1594,8 +1608,9 @@ impl Store {
         let (payload, encoding) = update.encode()?;
         let mut input = RecordInput::raw("state_update", payload);
         input.encoding = encoding;
+        let pieces = self.as_pieces(&mut write, &operation, head.as_ref(), &input.payload);
 
-        let (record, offset) = self.log.append(input, branch.id, next_seq)?;
+        let (record, offset) = self.log.append_as(input, branch.id, next_seq, pieces)?;
         // Tripwire: peek + append must agree because `write_lock` is held
         // across both. If this ever fires, the payload on disk would
         // claim id X while the record envelope says Y — silent corruption.
@@ -3527,6 +3542,43 @@ impl Store {
         })?;
         write.features = features;
         Ok(())
+    }
+
+    /// The payload of a whole value in pieces of the state's last whole value,
+    /// so a large value that changes a little costs the log the change. `None`
+    /// has it stored whole: a small or a first value, one unlike the last, or
+    /// one whose pieces can't be made or marked in the MANIFEST.
+    fn as_pieces(
+        &self,
+        write: &mut WriteState,
+        operation: &StateOperation,
+        head: Option<&crate::state::StateChainHead>,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        if payload.len() < PIECES_MIN_BYTES
+            || !matches!(operation, StateOperation::Set(_) | StateOperation::Snapshot(_))
+        {
+            return None;
+        }
+        let (last, runs) = self.last_whole_value(head?)?;
+        let pieces = pieces::split(&last.payload, &runs, payload)?;
+        self.require_features(write, FEATURE_PIECES).ok()?;
+        Some(pieces)
+    }
+
+    /// The newest whole value in a state's chain, or an older one where it lies
+    /// further back than `PIECES_LOOKBACK` updates, and where the log holds it.
+    fn last_whole_value(&self, head: &crate::state::StateChainHead) -> Option<(Record, Vec<Run>)> {
+        let mut offset = head.head_offset;
+        for _ in 0..PIECES_LOOKBACK {
+            let (record, runs) = self.log.read_with_runs(offset).ok()?;
+            let update = StateUpdateRecord::decode(&record).ok()?;
+            if matches!(update.operation, StateOperation::Set(_) | StateOperation::Snapshot(_)) {
+                return Some((record, runs));
+            }
+            offset = update.prev_update_offset?;
+        }
+        self.log.read_with_runs(head.last_full_snapshot_offset?).ok()
     }
 
     /// The format features a store must name to hold `operation`.
