@@ -1126,7 +1126,7 @@ impl StateManager {
     }
 
     /// `get_state` without the final copy: the cached bytes themselves.
-    fn get_state_shared(
+    pub(crate) fn get_state_shared(
         &self,
         branch_id: BranchId,
         state_id: &str,

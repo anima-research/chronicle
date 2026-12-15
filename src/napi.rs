@@ -12,9 +12,10 @@ use crate::{
     StateRegistration, StateStrategy, Store, StoreConfig,
 };
 use napi::bindgen_prelude::*;
-use napi::{Env, JsDeferred, JsObject};
+use napi::{Env, JsDeferred, JsFunction, JsObject, JsUnknown};
 use napi_derive::napi;
 use parking_lot::{Mutex, RwLock};
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -37,6 +38,63 @@ fn coded(code: ErrorCode, reason: impl ToString) -> napi::Error<ErrorCode> {
 // `resolve` runs there.
 fn as_js_error(env: Env, error: napi::Error<ErrorCode>) -> napi::Error {
     napi::Error::from(JsError::from(error).into_unknown(env))
+}
+
+/// About how many bytes of a long JSON array are parsed at once.
+const JSON_PAGE_BYTES: usize = 4 << 20;
+
+/// `bytes`, one JSON value, as the JavaScript engine's own `JSON.parse` reads
+/// it. A text `JSON.parse` doesn't take is serde_json's to read or refuse, so
+/// its error is the one thrown.
+fn parse_json(env: Env, bytes: &[u8]) -> Result<JsUnknown> {
+    parse_json_in_engine(env, bytes).or_else(|_| {
+        let deserialization = |reason: String| coded(ErrorCode::Deserialization, reason);
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| deserialization(e.to_string()))?;
+        env.to_js_value(&value).map_err(|e| deserialization(e.reason))
+    })
+}
+
+/// A long array is parsed a page at a time, and each page's text is let go
+/// before the next is made. So a large state is never held as a JavaScript
+/// string beside its value, and can be longer than the longest string.
+fn parse_json_in_engine(env: Env, bytes: &[u8]) -> napi::Result<JsUnknown> {
+    let json: JsObject = env.get_global()?.get_named_property("JSON")?;
+    let parse: JsFunction = json.get_named_property("parse")?;
+    let parse = |text: &str| parse.call(Some(&json), &[env.create_string(text)?]);
+
+    let text = std::str::from_utf8(bytes).map_err(|e| napi::Error::from_reason(e.to_string()))?;
+    let items: Vec<&RawValue> = if text.len() > JSON_PAGE_BYTES {
+        serde_json::from_str(text).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if items.is_empty() {
+        return parse(text);
+    }
+
+    let mut list = env.create_empty_array()?;
+    let mut page = String::new();
+    let mut first = 0;
+    for (last, item) in items.iter().enumerate() {
+        page.push(if page.is_empty() { '[' } else { ',' });
+        page.push_str(item.get());
+        if page.len() < JSON_PAGE_BYTES && last + 1 < items.len() {
+            continue;
+        }
+        page.push(']');
+        env.run_in_scope(|| {
+            let parsed = parse(&page)?.coerce_to_object()?;
+            for index in first..=last {
+                let item: JsUnknown = parsed.get_element_unchecked((index - first) as u32)?;
+                list.set_element(index as u32, item)?;
+            }
+            Ok(())
+        })?;
+        page.clear();
+        first = last + 1;
+    }
+    Ok(list.into_unknown())
 }
 
 /// JavaScript-friendly Store wrapper.
@@ -1362,18 +1420,11 @@ impl JsStore {
     }
 
     /// Get state as JSON.
-    #[napi]
-    pub fn get_state_json(&self, state_id: String) -> Result<Option<serde_json::Value>> {
+    #[napi(ts_return_type = "any | null")]
+    pub fn get_state_json(&self, env: Env, state_id: String) -> Result<Option<JsUnknown>> {
         let (store, branch) = self.target()?;
-        let state = store.get_state_on(branch, &state_id).map_err(to_napi_error)?;
-        match state {
-            Some(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
-        }
+        let state = store.state.get_state_shared(branch, &state_id).map_err(to_napi_error)?;
+        state.map(|state| parse_json(env, &state.data)).transpose()
     }
 
     /// Set state value (for Snapshot strategy).
@@ -1682,12 +1733,13 @@ impl JsStore {
     /// whole once, so that it answers at the index of the items, and throws
     /// as `getStateLen` does where that read meets a record that it can't
     /// read.
-    #[napi]
+    #[napi(ts_return_type = "any | null")]
     pub fn get_state_item_json(
         &self,
+        env: Env,
         state_id: String,
         index: i64,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<JsUnknown>> {
         if index < 0 {
             return Ok(None);
         }
@@ -1695,14 +1747,7 @@ impl JsStore {
         let item = store
             .get_state_item_on(branch, &state_id, index as usize)
             .map_err(to_napi_error)?;
-        match item {
-            Some(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
-        }
+        item.map(|bytes| parse_json(env, &bytes)).transpose()
     }
 
     /// Get several items of an AppendLog state by index, as JSON, in one
@@ -1720,18 +1765,19 @@ impl JsStore {
     /// state is materialized at most once for the whole call, not once per
     /// index. A request with no index that is zero or more (an empty one,
     /// or one of negative indices only) reads nothing.
-    #[napi]
+    #[napi(ts_return_type = "Array<any | undefined | null>")]
     pub fn get_state_items_json(
         &self,
+        env: Env,
         state_id: String,
         ordinals: Vec<i64>,
-    ) -> Result<Vec<Option<serde_json::Value>>> {
+    ) -> Result<Vec<Option<JsUnknown>>> {
         // A negative index answers null without a read, as getStateItemJson's
         // does; only the others go to the store.
         let asked: Vec<Option<usize>> = ordinals.iter().map(|&i| usize::try_from(i).ok()).collect();
         let wanted: Vec<usize> = asked.iter().flatten().copied().collect();
         if wanted.is_empty() {
-            return Ok(vec![None; ordinals.len()]);
+            return Ok(ordinals.iter().map(|_| None).collect());
         }
         let (store, branch) = self.target()?;
         let mut items = store
@@ -1746,11 +1792,7 @@ impl JsStore {
                     Some(_) => items.next().flatten(),
                     None => None,
                 };
-                item.map(|bytes| {
-                    serde_json::from_slice(&bytes)
-                        .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))
-                })
-                .transpose()
+                item.map(|bytes| parse_json(env, &bytes)).transpose()
             })
             .collect()
     }
@@ -2003,24 +2045,18 @@ impl JsStore {
     }
 
     /// Get state as JSON at a specific sequence (historical access).
-    #[napi]
+    #[napi(ts_return_type = "any | null")]
     pub fn get_state_json_at(
         &self,
+        env: Env,
         state_id: String,
         at_sequence: i64,
-    ) -> Result<Option<serde_json::Value>> {
+    ) -> Result<Option<JsUnknown>> {
         let (store, branch) = self.target()?;
         let state = store
             .get_state_at_on(branch, &state_id, Sequence(at_sequence as u64))
             .map_err(to_napi_error)?;
-        match state {
-            Some(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
-        }
+        state.map(|bytes| parse_json(env, &bytes)).transpose()
     }
 
     /// Get records that were caused by a given record.

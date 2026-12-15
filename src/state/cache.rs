@@ -172,8 +172,8 @@ impl<T> SharedCache<T> {
 }
 
 /// Materialized bytes of a state.
-pub(super) struct StateBytes {
-    pub(super) data: Vec<u8>,
+pub(crate) struct StateBytes {
+    pub(crate) data: Vec<u8>,
     /// Whether `data` is known to be this store's own serialization of the
     /// decoded value (what `serde_json` emits for the parsed items), as
     /// opposed to bytes a caller supplied in a `Set`/`Snapshot` that are
