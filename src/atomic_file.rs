@@ -111,6 +111,16 @@ impl Checkpoint {
             .is_some_and(|previous| previous.version == Some(version) && previous.still_published(path))
     }
 
+    /// The length of the file this writer last saved, while `path` still
+    /// names it unchanged.
+    pub(crate) fn saved_len(&self, path: &Path) -> Option<u64> {
+        let saved = self.saved.lock();
+        saved
+            .as_ref()
+            .filter(|previous| previous.still_published(path))
+            .map(|previous| previous.stamp.len)
+    }
+
     /// `save`, remembering that the bytes are the value at `version` (see
     /// `holds_version`). `None` remembers no version.
     pub(crate) fn save_versioned(

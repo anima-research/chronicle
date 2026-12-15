@@ -261,6 +261,18 @@ fn a_large_checkpoint_is_saved_as_the_log_grows_not_at_each_sync() {
     store.checkpoint().unwrap();
     assert_eq!(store.checkpoint_encode_count(), grown + 2, "checkpoint() saves them at once");
 
+    store.register_state_field_index("messages", "/n", FieldIndexKind::Number).unwrap();
+    let registered = store.checkpoint_encode_count();
+    store.sync().unwrap();
+    assert!(store.checkpoint_encode_count() > registered, "the log holds no registration to replay");
+    for name in ["state.bin", "state-indexes.bin", "branches.bin"] {
+        append_one(&store, 0);
+        store.sync().unwrap();
+        fs::remove_file(live.join(name)).unwrap();
+        store.sync().unwrap();
+        assert!(live.join(name).exists(), "a sync puts {name} back");
+    }
+
     store.create_branch("side", None).unwrap();
     store.delete_branch("side").unwrap();
     let deleted = store.checkpoint_encode_count();

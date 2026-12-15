@@ -119,6 +119,10 @@ const MANIFEST_HEADER_LEN: u64 = STORE_MAGIC.len() as u64 + 1;
 /// `sync` saves them.
 const MIN_AMORTIZED_CHECKPOINT: u64 = 1 << 20;
 
+/// The most the log grows before a `sync` saves larger ones again, which
+/// bounds what an open replays.
+const MAX_UNSAVED_LOG: u64 = 64 << 20;
+
 /// Admission state protected by the store's write mutex.
 #[derive(Default)]
 struct WriteState {
@@ -2690,8 +2694,13 @@ impl Store {
         let mut write = self.write_lock.lock();
         self.retry_metadata_checkpoint(&mut write)?;
         self.branch_by_id(branch_id)?;
-        self.state
-            .register_field_index(branch_id, state_id, field_path, kind)
+        let before = self.state.field_index_generation();
+        let registered = self.state.register_field_index(branch_id, state_id, field_path, kind);
+        // The log holds no registration to replay: the next sync saves it.
+        if self.state.field_index_generation() != before {
+            write.checkpoint_due = 0;
+        }
+        registered
     }
 
     /// Query ordinals of a registered `Number` field index within
@@ -3393,8 +3402,10 @@ impl Store {
     /// Flushes the record log and publishes the metadata checkpoints
     /// (`state.bin`, `state-indexes.bin` and `branches.bin`). Once the first
     /// two pass 1 MiB together, a call publishes them only when the log has
-    /// grown by their size since the last time, as every save rewrites them
-    /// whole; until then the open replays the updates from the log.
+    /// grown by their size, or by 64 MiB, since the last time, as every save
+    /// rewrites them whole; until then the open replays the updates from the
+    /// log. A call after a field index was registered, which the log doesn't
+    /// hold, or once one of the files is gone or replaced, publishes them too.
     /// [`Store::checkpoint`] and a drop always publish them. A failure to
     /// save `state-indexes.bin` is only logged: field indexes are derived, and
     /// `register_state_field_index` rebuilds a missing or stale one.
@@ -3483,7 +3494,11 @@ impl Store {
     /// branch change has saved its checkpoint.
     pub fn sync(&self) -> Result<()> {
         let mut write = self.write_lock.lock();
-        if write.checkpoint_required || self.log.size() >= write.checkpoint_due {
+        if write.checkpoint_required
+            || self.log.size() >= write.checkpoint_due
+            || self.state.saved_len().is_none()
+            || !self.branches.is_saved()
+        {
             self.sync_locked(&mut write)?;
         } else {
             self.log.sync()?;
@@ -3601,9 +3616,12 @@ impl Store {
         // before). They drop out of state.bin at the next sync.
         let purged = self.state.purge_retired_branches();
         write.checkpoint_required = false;
-        let saved = self.state.checkpoint_len();
-        write.checkpoint_due =
-            if purged == 0 && saved > MIN_AMORTIZED_CHECKPOINT { self.log.size() + saved } else { 0 };
+        let saved = self.state.saved_len().unwrap_or(0);
+        write.checkpoint_due = if purged == 0 && saved > MIN_AMORTIZED_CHECKPOINT {
+            self.log.size() + saved.min(MAX_UNSAVED_LOG)
+        } else {
+            0
+        };
         match write.pending_branch_event.take() {
             Some(BranchEvent::Created { branch, parent }) => {
                 self.subscriptions.broadcast_branch_created(&branch, parent)

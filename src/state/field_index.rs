@@ -785,6 +785,11 @@ impl FieldIndexManager {
         Ok(true)
     }
 
+    /// See `Checkpoint::saved_len`.
+    pub(crate) fn saved_len(&self, path: &Path) -> Option<u64> {
+        self.checkpoint.saved_len(path)
+    }
+
     fn save_as(&self, path: &Path, version: Option<u128>) -> Result<()> {
         let encoded = rmp_serde::to_vec(self)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;

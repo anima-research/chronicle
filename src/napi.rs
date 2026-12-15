@@ -2047,9 +2047,10 @@ impl JsStore {
 
     /// Flush pending record/state contents and publish metadata checkpoints.
     /// Once `state.bin` and `state-indexes.bin` pass 1 MiB together, it
-    /// publishes them only when the log has grown by their size since the last
-    /// time. Until then an open replays the updates from the log. `close()`
-    /// always publishes them.
+    /// publishes them only when the log has grown by their size, or by 64 MiB,
+    /// since the last time, after a field index was registered, or when one
+    /// is gone. Until then an open replays the updates from the log.
+    /// `close()` always publishes them.
     /// A failure to save field indexes is only logged, since they are derived.
     /// Once an fsync of the record log has failed, this call's own or a
     /// periodic one, records written since the last good fsync may not have
@@ -2467,8 +2468,8 @@ impl JsStore {
     /// branch's index costs memory proportional to the slot's length.
     ///
     /// Unlike `registerState`, this doesn't checkpoint before returning: an
-    /// index is derived from its state, so a crash before the next save
-    /// (see `sync()`) loses only the index. Queries then return `null`, the cue to call
+    /// index is derived from its state, so a crash before the next `sync()`
+    /// loses only the index. Queries then return `null`, the cue to call
     /// this again.
     #[napi]
     pub fn register_state_field_index(

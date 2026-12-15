@@ -742,6 +742,11 @@ impl BranchManager {
         self.save_selecting(current_id)
     }
 
+    /// Whether the file is there as this manager last saved it.
+    pub(crate) fn is_saved(&self) -> bool {
+        self.checkpoint.saved_len(&self.path).is_some()
+    }
+
     pub(crate) fn save_selecting(&self, current_id: BranchId) -> Result<()> {
         let index = self.index.read();
         let encoded = rmp_serde::to_vec(&*index)
