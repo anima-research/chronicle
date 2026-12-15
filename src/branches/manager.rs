@@ -374,6 +374,15 @@ impl BranchManager {
         report
     }
 
+    /// Whether a log with these highest sequences per branch holds every
+    /// record the saved heads cover.
+    pub(crate) fn heads_within(&self, log_max_seq: &HashMap<BranchId, Sequence>) -> bool {
+        self.index.read().branches.values().all(|branch| {
+            let held = log_max_seq.get(&branch.id).copied().max(branch.branch_point);
+            branch.head <= held.unwrap_or(Sequence(0))
+        })
+    }
+
     /// Reserve an identity that reached state.bin before branches.bin. It may
     /// have inherited state heads without ever appending a record of its own,
     /// so log-only reconciliation cannot prevent its accidental reuse.

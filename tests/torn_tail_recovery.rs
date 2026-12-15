@@ -164,6 +164,64 @@ fn midlog_corruption_still_fails_open() {
     assert!(needle_still_there, "mid-log corruption must not truncate the log");
 }
 
+/// The open store's files as a power loss leaves them when it takes the page
+/// of the log at `lost` and keeps the later ones.
+fn image_without_page(store: &Path, image: &Path, lost: usize) {
+    std::fs::create_dir(image).unwrap();
+    for entry in std::fs::read_dir(store).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() && entry.file_name() != "LOCK" {
+            std::fs::copy(entry.path(), image.join(entry.file_name())).unwrap();
+        }
+    }
+    let log = image.join("records.log");
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[lost..lost + 4096].fill(0);
+    std::fs::write(log, bytes).unwrap();
+}
+
+fn append_3000_bytes(store: &Store, n: u8) -> Sequence {
+    store.append(RecordInput::raw("message", vec![n; 3000])).unwrap().sequence
+}
+
+#[test]
+fn a_page_lost_since_the_last_sync_costs_the_records_from_it_on_and_the_store_opens() {
+    let dir = TempDir::new().unwrap();
+    let image = dir.path().join("image");
+    let store = Store::create(config(&dir.path().join("store"))).unwrap();
+    for n in 1..=3 {
+        append_3000_bytes(&store, n);
+    }
+    store.sync().unwrap();
+    for n in 4..=8 {
+        append_3000_bytes(&store, n);
+    }
+    // Record 6 holds the page's start, and record 8 is whole after it.
+    image_without_page(store.path(), &image, 4 * 4096);
+
+    let store = Store::open(config(&image)).unwrap();
+    let kept = store.query_range(None, None, 100, false, None).unwrap();
+    assert_eq!(kept.iter().map(|record| record.payload[0]).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    assert!(store.recovery().unwrap().dropped_bytes > 0);
+    assert_eq!(append_3000_bytes(&store, 9), Sequence(6));
+}
+
+/// The log is fsynced every 100 records, so a power loss can't have done this.
+#[test]
+fn damage_with_a_hundred_whole_records_after_it_is_refused_and_nothing_is_cut() {
+    let dir = TempDir::new().unwrap();
+    let image = dir.path().join("image");
+    let store = Store::create(config(&dir.path().join("store"))).unwrap();
+    for n in 1..=102 {
+        append_3000_bytes(&store, n);
+    }
+    image_without_page(store.path(), &image, 0);
+    let before = std::fs::read(image.join("records.log")).unwrap();
+
+    assert!(matches!(Store::open(config(&image)), Err(StoreError::Corruption(_))));
+    assert_eq!(std::fs::read(image.join("records.log")).unwrap(), before);
+}
+
 /// Regression for the duplicate-sequence bug: a stale `branches.bin` (persisted
 /// head older than the durable log) must NOT let the next append reuse a
 /// sequence already occupied by a durable record. Reconciliation raises the

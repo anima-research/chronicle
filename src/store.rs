@@ -492,9 +492,13 @@ impl Store {
         Self::refuse_a_lost_log(&config.path)?;
 
         // Open components
-        let log = Arc::new(RecordLog::open(config.path.join("records.log"))?);
-        let mut state = StateManager::load(config.path.join("state.bin"))?;
         let branches = BranchManager::load(config.path.join("branches.bin"))?;
+        let log = Arc::new(RecordLog::open_after_sync(
+            config.path.join("records.log"),
+            RecordLog::DEFAULT_SYNC_INTERVAL,
+            |max_seq| branches.heads_within(max_seq),
+        )?);
+        let mut state = StateManager::load(config.path.join("state.bin"))?;
         Self::refuse_an_emptied_log(&config.path, &log, &state)?;
         let blobs = BlobStorage::new(config.path.join("blobs"), config.blob_cache_size)?;
         blobs.remove_staging_files();

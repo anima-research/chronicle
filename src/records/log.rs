@@ -28,11 +28,11 @@ thread_local! {
 /// tail, and reports it even when no tail was torn.
 #[derive(Clone, Debug)]
 pub struct RecoveryReport {
-    /// Byte offset the file was truncated back to (end of the last valid
-    /// record), or the log's length when nothing was torn.
+    /// Byte offset the file was truncated back to (end of the last record
+    /// before the first bad one), or the log's length when nothing was torn.
     pub truncated_at: u64,
-    /// Number of trailing bytes discarded. NOTE: this is *all* bytes after the
-    /// last valid record — with the default `sync_interval`, up to that many
+    /// Number of trailing bytes discarded. NOTE: this is *all* bytes from the
+    /// first bad record on — with the default `sync_interval`, up to that many
     /// un-fsynced records. Bit-rot in the final fsynced record is
     /// indistinguishable from a tear and is counted here too. 0 when nothing
     /// was torn.
@@ -142,7 +142,7 @@ thread_local! {
 
 impl RecordLog {
     /// Default sync interval - sync every 100 writes for balance of durability and performance.
-    const DEFAULT_SYNC_INTERVAL: u64 = 100;
+    pub(crate) const DEFAULT_SYNC_INTERVAL: u64 = 100;
 
     const SYNC_BYTES: usize = 64 * 1024 * 1024;
 
@@ -192,6 +192,20 @@ impl RecordLog {
     /// Corruption in the *middle* of the log — a bad record with valid records
     /// after it — is NOT auto-recoverable and fails with `StoreError::Corruption`.
     pub fn open_with_sync_interval(path: impl AsRef<Path>, sync_interval: u64) -> Result<Self> {
+        Self::open_after_sync(path, sync_interval, |_| false)
+    }
+
+    /// Open a store's log. `holds_synced` says whether a log with these
+    /// highest sequences per branch holds all that the last sync saved.
+    ///
+    /// Pages reach the disk in any order, so a power loss can take one written
+    /// since the last fsync and keep a later one. Such damage is cut off like
+    /// a torn tail, with the valid records after it.
+    pub(crate) fn open_after_sync(
+        path: impl AsRef<Path>,
+        sync_interval: u64,
+        holds_synced: impl Fn(&HashMap<BranchId, Sequence>) -> bool,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 
         let mut file = OpenOptions::new()
@@ -207,7 +221,7 @@ impl RecordLog {
         // tail record (crash mid-append) by truncating to the last valid
         // record; fails on mid-log corruption.
         let (next_id, file_size, branch_max_seq, recovery) = if file_size > 0 {
-            let scan = Self::scan_log(&mut file, &path, file_size)?;
+            let scan = Self::scan_log(&mut file, &path, file_size, sync_interval, holds_synced)?;
             let recovery = if scan.valid_len < file_size {
                 let dropped = file_size - scan.valid_len;
                 tracing::warn!(
@@ -216,7 +230,7 @@ impl RecordLog {
                     dropped_bytes = dropped,
                     valid_records = scan.valid_records,
                     "record log tail was torn (crash during append); truncating ALL bytes \
-                     after the last valid record. Up to `sync_interval` un-fsynced records may \
+                     from the first bad record on. Up to `sync_interval` un-fsynced records may \
                      be lost, and bit-rot in the final fsynced record is indistinguishable from \
                      a tear and is dropped the same way"
                 );
@@ -680,7 +694,7 @@ impl RecordLog {
     /// Like [`Self::read_record`] but rejects any framed length field that
     /// exceeds `remaining` (bytes from the record start to EOF) *before*
     /// allocating. Used on the recovery paths ([`Self::scan_log`],
-    /// [`Self::has_valid_record_after`]) where the length fields come from
+    /// [`Self::valid_records_after`]) where the length fields come from
     /// possibly-torn or garbage bytes: a corrupt `payload_len` of `0xFFFFFFFF`
     /// would otherwise request a 4 GiB allocation and OOM-kill the process
     /// mid-recovery (fatal inside a memory-cgroup'd container).
@@ -833,13 +847,20 @@ impl RecordLog {
     /// - if the read error is *not* a torn-tail candidate (`UnexpectedEof`,
     ///   `InvalidFormat`, `ChecksumMismatch`), it propagates — a real I/O error
     ///   (e.g. `EIO`) must fail the open, never trigger truncation;
-    /// - else if any *valid* record exists after the failure point, this is
-    ///   mid-log corruption — unrecoverable without data loss — and an error
-    ///   is returned;
+    /// - else if any *valid* record exists after the failure point, and a power
+    ///   loss can't explain it (see [`Self::open_after_sync`]), this is mid-log
+    ///   corruption — unrecoverable without data loss — and an error is
+    ///   returned;
     /// - otherwise the invalid bytes are a torn tail record (crash during the
     ///   last append) and the result is returned with `valid_len < file_size`,
     ///   so the caller can truncate.
-    fn scan_log(file: &mut File, path: &Path, file_size: u64) -> Result<ScanResult> {
+    fn scan_log(
+        file: &mut File,
+        path: &Path,
+        file_size: u64,
+        sync_interval: u64,
+        holds_synced: impl Fn(&HashMap<BranchId, Sequence>) -> bool,
+    ) -> Result<ScanResult> {
         let mut max_id = 0u64;
         let mut valid_len = 0u64;
         let mut valid_records = 0u64;
@@ -873,7 +894,10 @@ impl RecordLog {
                         return Err(e);
                     }
 
-                    if Self::has_valid_record_after(file, valid_len, file_size, max_id)? {
+                    let after =
+                        Self::valid_records_after(file, valid_len, file_size, max_id, sync_interval)?;
+                    let lost_page = after < sync_interval && holds_synced(&branch_max_seq);
+                    if after > 0 && !lost_page {
                         return Err(StoreError::Corruption(format!(
                             "corrupt record at offset {} with valid records after it; \
                              refusing to open (mid-log corruption is not auto-recoverable): {}",
@@ -886,7 +910,8 @@ impl RecordLog {
                         path = %path.display(),
                         offset = valid_len,
                         error = %e,
-                        "record log tail classified as torn (no valid record follows)"
+                        valid_records_after = after,
+                        "record log tail classified as torn"
                     );
                     break;
                 }
@@ -901,7 +926,8 @@ impl RecordLog {
         })
     }
 
-    /// Check whether any fully valid record starts strictly after `bad_offset`.
+    /// Count the fully valid records that start strictly after `bad_offset`,
+    /// up to `limit`.
     ///
     /// Scans the remaining bytes for the record magic and attempts a
     /// length-bounded parse (including checksum) at each candidate. A candidate
@@ -914,14 +940,16 @@ impl RecordLog {
     ///
     /// Used to distinguish a recoverable torn tail (no valid record follows)
     /// from mid-log corruption (valid records follow the bad one).
-    fn has_valid_record_after(
+    fn valid_records_after(
         file: &mut File,
         bad_offset: u64,
         file_size: u64,
         max_id: u64,
-    ) -> Result<bool> {
+        limit: u64,
+    ) -> Result<u64> {
         const CHUNK_SIZE: u64 = 64 * 1024;
         let magic_len = LOG_MAGIC.len(); // 4
+        let mut found = 0;
 
         // Start strictly after the failed record's own start (its magic may
         // itself be valid — the record is torn further in).
@@ -941,7 +969,10 @@ impl RecordLog {
                         match Self::read_record_bounded(file, file_size - candidate) {
                             Ok(rec) => {
                                 if rec.id.0 > max_id {
-                                    return Ok(true);
+                                    found += 1;
+                                    if found >= limit {
+                                        return Ok(found);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -976,7 +1007,7 @@ impl RecordLog {
             pos += (read_len - (magic_len - 1)) as u64;
         }
 
-        Ok(false)
+        Ok(found)
     }
 }
 
