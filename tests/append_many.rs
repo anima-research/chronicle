@@ -100,7 +100,7 @@ fn observe(store: &Store, id: &str) -> Value {
         .map(|it| it.map(|item| item.unwrap()).collect());
     let tags: Vec<Option<Vec<u32>>> = ["a", "b", "c"]
         .iter()
-        .map(|tag| store.query_state_index_eq(id, "/tag", tag, None, None))
+        .map(|tag| store.query_state_index_eq(id, "/tag", tag, None, None).unwrap())
         .collect();
     json!({
         "state": text(store.get_state(id).unwrap()),
@@ -110,8 +110,8 @@ fn observe(store: &Store, id: &str) -> Value {
         "items": items,
         "iterated": iterated,
         "tags": tags,
-        "n_range": store.query_state_index_range(id, "/n", Some(0.0), Some(20.0), None, None, false),
-        "n_all": store.query_state_index_range(id, "/n", None, None, None, None, true),
+        "n_range": store.query_state_index_range(id, "/n", Some(0.0), Some(20.0), None, None, false).unwrap(),
+        "n_all": store.query_state_index_range(id, "/n", None, None, None, None, true).unwrap(),
     })
 }
 
@@ -407,9 +407,9 @@ fn field_indexes_take_every_item_of_a_batch() {
         .update_state("log", StateOperation::Append(serde_json::to_vec(&json!({"id": "3"})).unwrap()))
         .unwrap();
     store.update_state("log", batch(&[json!({"id": "2"}), json!({"id": "4"})])).unwrap();
-    assert_eq!(store.query_state_index_eq("log", "/id", "1", None, None), Some(vec![0, 2]));
-    assert_eq!(store.query_state_index_eq("log", "/id", "2", None, None), Some(vec![1, 4]));
-    assert_eq!(store.query_state_index_eq("log", "/id", "4", None, None), Some(vec![5]));
+    assert_eq!(store.query_state_index_eq("log", "/id", "1", None, None).unwrap(), Some(vec![0, 2]));
+    assert_eq!(store.query_state_index_eq("log", "/id", "2", None, None).unwrap(), Some(vec![1, 4]));
+    assert_eq!(store.query_state_index_eq("log", "/id", "4", None, None).unwrap(), Some(vec![5]));
 
     store
         .update_state(
@@ -417,7 +417,7 @@ fn field_indexes_take_every_item_of_a_batch() {
             StateOperation::AppendMany(vec![b"{\"id\":\"5\"}".to_vec(), b"{not json".to_vec()]),
         )
         .unwrap();
-    assert_eq!(store.query_state_index_eq("log", "/id", "1", None, None), None, "poisoned, not short");
+    assert_eq!(store.query_state_index_eq("log", "/id", "1", None, None).unwrap(), None, "poisoned, not short");
 }
 
 // ---------------------------------------------------------------------------
@@ -703,11 +703,11 @@ fn stamped(item: &Value, by: &str, at: &str, record: &chronicle::Record) -> Valu
 fn observe_stamped(store: &Store, id: &str) -> Value {
     json!({
         "reads": observe(store, id),
-        "by": store.get_state_index_value_counts(id, "/by"),
-        "at": store.query_state_index_range(id, "/at", None, None, None, None, false),
-        "ids": store.get_state_index_value_counts(id, "/id"),
+        "by": store.get_state_index_value_counts(id, "/by").unwrap(),
+        "at": store.query_state_index_range(id, "/at", None, None, None, None, false).unwrap(),
+        "ids": store.get_state_index_value_counts(id, "/id").unwrap(),
         "id_ordinals": (0..40)
-            .map(|k| store.query_state_index_eq(id, "/id", &format!("m{k}"), None, None))
+            .map(|k| store.query_state_index_eq(id, "/id", &format!("m{k}"), None, None).unwrap())
             .collect::<Vec<_>>(),
     })
 }
@@ -944,7 +944,7 @@ fn check_identity_ordinals(
         if let Some(own) = item.get("id").and_then(Value::as_str) {
             for id in ["single", "batched"] {
                 assert_eq!(
-                    store.query_state_index_eq(id, "/id", own, None, None),
+                    store.query_state_index_eq(id, "/id", own, None, None).unwrap(),
                     Some(vec![1 + i as u32]),
                     "{id}: {own}"
                 );
@@ -956,17 +956,17 @@ fn check_identity_ordinals(
     let n = items.len() as u32;
     let batch_ordinals: Vec<u32> = (1..=n).collect();
     assert_eq!(
-        store.query_state_index_eq("batched", "/by", &batch.record.id.0.to_string(), None, None),
+        store.query_state_index_eq("batched", "/by", &batch.record.id.0.to_string(), None, None).unwrap(),
         Some(batch_ordinals.clone())
     );
     let at = batch.record.sequence.0 as f64;
     assert_eq!(
-        store.query_state_index_range("batched", "/at", Some(at), Some(at), None, None, false),
+        store.query_state_index_range("batched", "/at", Some(at), Some(at), None, None, false).unwrap(),
         Some(batch_ordinals)
     );
     for (i, record) in singles.iter().enumerate() {
         assert_eq!(
-            store.query_state_index_eq("single", "/by", &record.id.0.to_string(), None, None),
+            store.query_state_index_eq("single", "/by", &record.id.0.to_string(), None, None).unwrap(),
             Some(vec![1 + i as u32])
         );
     }

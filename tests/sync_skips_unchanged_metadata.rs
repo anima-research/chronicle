@@ -111,9 +111,9 @@ fn a_state_append_is_saved_and_survives_reopen() {
     }
     let store = Store::open(config(&dir)).unwrap();
     assert_eq!(store.get_state_len("messages").unwrap(), Some(101));
-    // The index loaded from state-indexes.bin covers the late item.
+    // The field registered in state-indexes.bin finds the late item.
     let late = store
-        .query_state_index_eq("messages", "/metadata/channelId", "late", None, None)
+        .query_state_index_eq("messages", "/metadata/channelId", "late", None, None).unwrap()
         .unwrap();
     assert_eq!(late, vec![100]);
 }
@@ -154,7 +154,7 @@ fn a_new_field_index_alone_is_saved() {
     }
     let store = Store::open(config(&dir)).unwrap();
     let all = store
-        .query_state_index_eq("messages", "/text", "x", None, None)
+        .query_state_index_eq("messages", "/text", "x", None, None).unwrap()
         .unwrap();
     assert_eq!(all.len(), 50);
 }
@@ -211,7 +211,7 @@ fn a_crash_after_skipped_or_partial_saves_reopens_correctly() {
             .register_state_field_index("messages", "/metadata/channelId", FieldIndexKind::String)
             .unwrap();
         let late = store
-            .query_state_index_eq("messages", "/metadata/channelId", "late", None, None)
+            .query_state_index_eq("messages", "/metadata/channelId", "late", None, None).unwrap()
             .unwrap();
         assert_eq!(late.len(), got - 300, "{}", path.display());
         store.sync().unwrap();

@@ -419,7 +419,7 @@ test('Missing, wrong-kind and poisoned indexes differ from successful empty quer
   assert.equal(time(), null);
   assert.equal(counts(), null);
   for (const [field, kind] of [[TIME, 'number'], [TOP, 'string']]) {
-    assert.throws(() => view.registerStateFieldIndex(SHARED, field, kind));
+    view.registerStateFieldIndex(SHARED, field, kind);
   }
   assert.equal(time(), null);
   assert.equal(rooms(), null);

@@ -99,6 +99,10 @@ fn indexed_messages_of(messages: usize, branches: usize, body_bytes: usize) -> P
     store
         .register_state_field_index("messages", "/id", FieldIndexKind::String)
         .unwrap();
+    // A field's first search reads the list. The probes measure later ones.
+    store.query_state_index_range("messages", "/timestamp", None, None, None, None, false).unwrap();
+    store.query_state_index_eq("messages", "/channel", "", None, None).unwrap();
+    store.query_state_index_eq("messages", "/id", "", None, None).unwrap();
     store.sync().unwrap();
     ProbeStore {
         store,
@@ -176,7 +180,7 @@ fn cold_metadata_and_narrow_index_probes_do_not_scale_with_message_content() {
     );
 
     let heavy = indexed_messages_of(small.messages, small.branches, 64 * 1024);
-    let counts = |p: &ProbeStore| p.store.get_state_index_value_counts("messages", "/channel");
+    let counts = |p: &ProbeStore| p.store.get_state_index_value_counts("messages", "/channel").unwrap();
     let check_counts = |p: &ProbeStore, got: Option<Vec<(String, u32)>>| {
         let mut counts = got.expect("registered channel index");
         counts.sort_unstable();
@@ -212,7 +216,7 @@ fn cold_metadata_and_narrow_index_probes_do_not_scale_with_message_content() {
         |p| {
             id_keys(p)
                 .into_iter()
-                .map(|(key, _)| p.store.query_state_index_eq("messages", "/id", &key, None, None))
+                .map(|(key, _)| p.store.query_state_index_eq("messages", "/id", &key, None, None).unwrap())
                 .collect::<Vec<_>>()
         },
         |p, got| {
@@ -231,7 +235,7 @@ fn cold_metadata_and_narrow_index_probes_do_not_scale_with_message_content() {
         &deep,
         |p| {
             p.store
-                .query_state_index_eq("messages", "/channel", "rare", None, None)
+                .query_state_index_eq("messages", "/channel", "rare", None, None).unwrap()
         },
         |p, got| assert_eq!(got, Some(vec![p.messages as u32 - 1])),
     );
@@ -254,7 +258,7 @@ fn cold_metadata_and_narrow_index_probes_do_not_scale_with_message_content() {
                 None,
                 None,
                 false,
-            )
+            ).unwrap()
         },
         |p, got| {
             let mid = (p.messages / 2) as u32;

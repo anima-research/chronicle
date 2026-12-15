@@ -20,7 +20,7 @@ const MAX_LINKS: usize = 40;
 
 /// Remembers the last checkpoint this writer published, including one whose
 /// directory it couldn't sync.
-/// The serialized digest avoids a second in-memory copy of large field indexes.
+/// The serialized digest avoids a second in-memory copy of a large checkpoint.
 /// File identity prevents a deleted/replaced checkpoint from being skipped.
 #[derive(Debug, Default)]
 pub(crate) struct Checkpoint {
@@ -102,7 +102,7 @@ impl Checkpoint {
     /// Whether this writer's last save at `path` was of the value at
     /// `version` and the file it published is still there unchanged. A
     /// caller that counts the changes to its value asks this first and skips
-    /// encoding a value it already saved: for a large field index, encoding
+    /// encoding a value it already saved: for a large state index, encoding
     /// and hashing the bytes cost far more than the write the digest skips.
     pub(crate) fn holds_version(&self, path: &Path, version: u128) -> bool {
         let saved = self.saved.lock();

@@ -103,7 +103,7 @@ fn check_write_admission(store: &Store) {
     assert_eq!(store.list_branches().len(), before_branches);
     assert_eq!(store.current_branch().head, before_head);
     assert!(store
-        .query_state_index_range("items", "/n", None, None, None, None, false)
+        .query_state_index_range("items", "/n", None, None, None, None, false).unwrap()
         .is_none());
 }
 
@@ -464,7 +464,7 @@ fn a_deletion_whose_checkpoint_fails_leaves_the_branch_with_what_the_store_held(
     };
     assert_eq!(failures(), [("feature".to_string(), "rows".to_string())]);
     let read = || serde_json::from_slice::<Value>(&store.get_state_on(feature.id, "items").unwrap().unwrap()).unwrap();
-    let query = || store.query_state_index_range_on(feature.id, "items", "/n", None, None, None, None, false);
+    let query = || store.query_state_index_range_on(feature.id, "items", "/n", None, None, None, None, false).unwrap();
     assert_eq!(read(), json!([{ "n": 1 }, { "n": 2 }]));
     assert_eq!(query(), Some(vec![0, 1]));
     let events = branch_events(&store);

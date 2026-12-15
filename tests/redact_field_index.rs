@@ -33,7 +33,7 @@ fn a_redact_past_u32_leaves_a_field_index_as_the_value() {
         op(&store, StateOperation::Append(serde_json::to_vec(&json!({ "id": id })).unwrap()));
     }
     store.register_state_field_index("s", "/id", FieldIndexKind::String).unwrap();
-    let ordinals = |id: &str| store.query_state_index_eq("s", "/id", id, None, None).unwrap();
+    let ordinals = |id: &str| store.query_state_index_eq("s", "/id", id, None, None).unwrap().unwrap();
     op(&store, StateOperation::Redact { start: 1 << 32, end: (1 << 32) + 1 });
     assert_eq!(value(&store).len(), 5);
     assert_eq!((ordinals("a"), ordinals("b")), (vec![0], vec![1]));

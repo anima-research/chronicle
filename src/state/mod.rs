@@ -12,7 +12,7 @@ mod operations;
 mod tracked;
 
 pub use cache::StateItems;
-pub use field_index::{FieldIndexKind, FieldIndexManager};
+pub use field_index::FieldIndexKind;
 pub use manager::{
     BranchHeads, ChainStats, CompactionStats, SnapshotNeeded, StateChainHead, StateIndex,
     StateManager, StateSelection,

@@ -2443,29 +2443,22 @@ impl JsStore {
 
     // --- State Field Indexes ---
 
-    /// Register (or refresh) a secondary index on a JSON field of every item
-    /// in a state slot (state slots are JSON arrays, e.g. context-manager's
-    /// `messages` slot). `field` is a JSON-pointer path (e.g. `/timestamp` or
-    /// `/metadata/external/channelId`). `kind` is `"number"` or `"string"`.
+    /// Let this branch search a JSON field of every item in a list state, such
+    /// as context-manager's `messages`. `field` is a JSON pointer (e.g.
+    /// `/timestamp` or `/metadata/external/channelId`). `kind` is `"number"`
+    /// or `"string"`.
     ///
-    /// Idempotent — a no-op if an index for this `(stateId, field)` is
-    /// already registered, fresh (same branch, same slot head), and of the
-    /// same kind. Incrementally maintained thereafter as the slot mutates
-    /// (append, edit, redact, set/snapshot) on the branch it was registered
-    /// on, and persisted alongside the store.
+    /// Registering reads nothing, and registering again changes nothing. The
+    /// field's first search reads the list, and a later one reads only the
+    /// parts of it that writes changed since.
     ///
-    /// Indexes are per branch (the current branch; on a view, the pinned
-    /// branch). Writes on other branches to the same `stateId` neither
-    /// update nor drop this index, and a branch that has not registered the
-    /// index has none: queries there return `null` until it registers its
-    /// own. Registering on a branch whose slot is unchanged since it forked
-    /// copies the parent's index instead of rebuilding it; either way each
-    /// branch's index costs memory proportional to the slot's length.
+    /// Registrations are per branch (the current branch; on a view, the
+    /// pinned branch), and a new branch starts with none. Branches share the
+    /// memory of the parts of the list they share.
     ///
-    /// Unlike `registerState`, this doesn't checkpoint before returning: an
-    /// index is derived from its state, so a crash before the next `sync()`
-    /// loses only the index. Queries then return `null`, the cue to call
-    /// this again.
+    /// Unlike `registerState`, this doesn't checkpoint before returning, so a
+    /// crash before the next `sync()` loses the registration. Queries then
+    /// return `null`, the cue to call this again.
     #[napi]
     pub fn register_state_field_index(
         &self,
@@ -2497,11 +2490,11 @@ impl JsStore {
     /// ordinals (array indices), not content — fetch items separately via
     /// `getStateItemJson`/`getStateSlice`.
     ///
-    /// Returns `null` if no such `"number"` index is currently registered
-    /// on this branch (never registered there, registered as `"string"`
-    /// instead, or dropped by a parse failure) — distinct from `[]`, an index
-    /// that exists but has no matches in range. Treat `null` as "call
-    /// `registerStateFieldIndex` again", not as "empty range".
+    /// Returns `null` if this branch hasn't registered the field as a
+    /// `"number"`, or if the state's value isn't a list of JSON items — distinct
+    /// from `[]`, which says that nothing matched. Treat `null` as "call
+    /// `registerStateFieldIndex` again", not as "empty range". Throws if the
+    /// log can't be read.
     #[napi]
     pub fn query_state_index_range(
         &self,
@@ -2510,23 +2503,24 @@ impl JsStore {
         opts: JsIndexRangeQuery,
     ) -> Result<Option<Vec<u32>>> {
         let (store, branch) = self.target()?;
-        Ok(store.query_state_index_range_on(
-            branch,
-            &state_id,
-            &field,
-            opts.gte,
-            opts.lte,
-            opts.limit.map(|l| l as usize),
-            opts.offset.map(|o| o as usize),
-            opts.reverse.unwrap_or(false),
-        ))
+        store
+            .query_state_index_range_on(
+                branch,
+                &state_id,
+                &field,
+                opts.gte,
+                opts.lte,
+                opts.limit.map(|l| l as usize),
+                opts.offset.map(|o| o as usize),
+                opts.reverse.unwrap_or(false),
+            )
+            .map_err(to_napi_error)
     }
 
     /// Query ordinals of a registered string field index equal to `value`.
     /// Returns matching ordinals only.
     ///
-    /// Returns `null` if no such `"string"` index is currently registered —
-    /// see `queryStateIndexRange`'s doc for the `null` vs `[]` distinction.
+    /// Returns `null` as `queryStateIndexRange` does, here for a `"string"`.
     #[napi]
     pub fn query_state_index_eq(
         &self,
@@ -2536,20 +2530,21 @@ impl JsStore {
         opts: JsIndexEqQuery,
     ) -> Result<Option<Vec<u32>>> {
         let (store, branch) = self.target()?;
-        Ok(store.query_state_index_eq_on(
-            branch,
-            &state_id,
-            &field,
-            &value,
-            opts.limit.map(|l| l as usize),
-            opts.offset.map(|o| o as usize),
-        ))
+        store
+            .query_state_index_eq_on(
+                branch,
+                &state_id,
+                &field,
+                &value,
+                opts.limit.map(|l| l as usize),
+                opts.offset.map(|o| o as usize),
+            )
+            .map_err(to_napi_error)
     }
 
     /// Distinct values and ordinal counts for a registered string field
-    /// index — O(index size), no content decoding.
-    ///
-    /// Returns `null` if no such `"string"` index is currently registered.
+    /// index. Returns `null` as `queryStateIndexRange` does, here for a
+    /// `"string"`.
     #[napi]
     pub fn get_state_index_value_counts(
         &self,
@@ -2557,13 +2552,14 @@ impl JsStore {
         field: String,
     ) -> Result<Option<Vec<JsValueCount>>> {
         let (store, branch) = self.target()?;
-        Ok(store
+        let counts = store
             .get_state_index_value_counts_on(branch, &state_id, &field)
-            .map(|counts| {
-                counts
-                    .into_iter()
-                    .map(|(value, count)| JsValueCount { value, count })
-                    .collect()
-            }))
+            .map_err(to_napi_error)?;
+        Ok(counts.map(|counts| {
+            counts
+                .into_iter()
+                .map(|(value, count)| JsValueCount { value, count })
+                .collect()
+        }))
     }
 }
