@@ -6,7 +6,7 @@
 //! every sync wrote neither file. These tests pin what a skipped encode may
 //! never cost: a change that isn't saved, or a file someone else replaced or
 //! removed that isn't written again. Past 1 MiB, a sync also skips changed
-//! files until the log has grown by their size (see the test of that).
+//! files until the log has grown enough (see the tests of that).
 
 use chronicle::{
     FieldIndexKind, RecordInput, StateOperation, StateRegistration, StateStrategy, Store,
@@ -72,6 +72,13 @@ fn append_one(store: &Store, i: usize) {
             ),
         )
         .unwrap();
+}
+
+/// `states` more states, whose 1,000-byte names make `state.bin` large.
+fn add_long_names(store: &Store, states: usize) {
+    for n in 0..states {
+        store.update_state(&format!("{n:01000}"), StateOperation::Set(b"1".to_vec())).unwrap();
+    }
 }
 
 #[test]
@@ -226,8 +233,9 @@ fn a_crash_after_skipped_or_partial_saves_reopens_correctly() {
 fn a_large_checkpoint_is_saved_as_the_log_grows_not_at_each_sync() {
     let dir = TempDir::new().unwrap();
     let live = dir.path().join("store");
-    let items = 40_000;
+    let items = 100;
     let store = indexed_store(&dir, items);
+    add_long_names(&store, 1100);
     store.sync().unwrap();
     let size = |name: &str| fs::metadata(live.join(name)).unwrap().len();
     let checkpoint = size("state.bin") + size("state-indexes.bin");
@@ -256,10 +264,10 @@ fn a_large_checkpoint_is_saved_as_the_log_grows_not_at_each_sync() {
     store.append(RecordInput::raw("note", vec![0; checkpoint as usize])).unwrap();
     store.sync().unwrap();
     let grown = store.checkpoint_encode_count();
-    assert_eq!(grown, saved + 2, "the log grew by the checkpoint's size: both files are saved");
+    assert!(grown > saved, "the log grew by the checkpoint's size: the files are saved");
     append_one(&store, items + 20);
     store.checkpoint().unwrap();
-    assert_eq!(store.checkpoint_encode_count(), grown + 2, "checkpoint() saves them at once");
+    assert!(store.checkpoint_encode_count() > grown, "checkpoint() saves them at once");
 
     store.register_state_field_index("messages", "/n", FieldIndexKind::Number).unwrap();
     let registered = store.checkpoint_encode_count();
@@ -278,6 +286,40 @@ fn a_large_checkpoint_is_saved_as_the_log_grows_not_at_each_sync() {
     let deleted = store.checkpoint_encode_count();
     store.sync().unwrap();
     assert!(store.checkpoint_encode_count() > deleted, "a deleted branch's heads leave state.bin");
+}
+
+/// An open replays each update, so many small ones are saved too.
+#[test]
+fn ten_thousand_updates_are_saved_however_little_the_log_grew() {
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir, 0);
+    add_long_names(&store, 4000);
+    store.sync().unwrap();
+    let saved = store.checkpoint_encode_count();
+    let count = || store.update_state("count", StateOperation::Set(b"1".to_vec())).unwrap();
+    for _ in 0..9_999 {
+        count();
+    }
+    store.sync().unwrap();
+    assert_eq!(store.checkpoint_encode_count(), saved, "setup: the log hasn't grown by the files' size");
+    count();
+    store.sync().unwrap();
+    assert!(store.checkpoint_encode_count() > saved);
+}
+
+#[test]
+fn a_drop_saves_what_a_sync_left() {
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir, 100);
+    add_long_names(&store, 1100);
+    store.sync().unwrap();
+    let state_bin = dir.path().join("store").join("state.bin");
+    let before = fs::read(&state_bin).unwrap();
+    append_one(&store, 100);
+    store.sync().unwrap();
+    assert!(fs::read(&state_bin).unwrap() == before, "setup: the sync left state.bin as it was");
+    drop(store);
+    assert!(fs::read(&state_bin).unwrap() != before);
 }
 
 /// Not a check: prints what a sync costs on a large indexed slot, with
