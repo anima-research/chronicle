@@ -49,11 +49,13 @@ fn reading_a_large_list_keeps_no_copy_of_it() {
 
     let store = Store::open(config).unwrap();
     let before = LIVE.load(Relaxed);
+    assert!(store.get_state("messages").unwrap().unwrap().len() > ITEMS * BODY);
     let item = store.get_state_item("messages", 17).unwrap().unwrap();
     assert!(item.starts_with(b"{\"t\":17,"));
     assert!(store.get_state_slice("messages", 100, 50).unwrap().unwrap().len() > 50 * BODY);
     assert!(store.get_state("messages").unwrap().unwrap().len() > ITEMS * BODY);
     store.register_state_field_index("messages", "/t", FieldIndexKind::Number).unwrap();
+    assert_eq!(store.state_reconstruction_count(), 1, "the list was read from the log again");
     let kept = LIVE.load(Relaxed).saturating_sub(before);
     assert!(kept < ITEMS * BODY / 20, "{kept} bytes kept for a list of {}", ITEMS * BODY);
 }

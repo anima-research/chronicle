@@ -80,23 +80,6 @@ fn items_are_the_ones_the_whole_value_holds() {
     }
 }
 
-/// The byte cache doesn't keep a value this large, so the items must.
-#[test]
-fn a_list_too_large_for_the_byte_cache_is_decoded_once() {
-    let dir = TempDir::new().unwrap();
-    let store = list_store(&dir);
-    for i in 0..4 {
-        let items = (0..17).map(|_| format!("\"{}\"", i.to_string().repeat(1 << 20)).into_bytes());
-        store.append_many_to_state("s", items.collect()).unwrap();
-    }
-    store.clear_state_caches();
-    let before = store.state_reconstruction_count();
-    let value = store.get_state("s").unwrap().unwrap();
-    assert!(value.len() > 64 << 20);
-    assert!(store.get_state("s").unwrap().unwrap() == value);
-    assert_eq!(store.state_reconstruction_count(), before + 1);
-}
-
 /// Items on both sides of what is synced, with another state's records
 /// between them.
 #[test]

@@ -19,10 +19,6 @@ thread_local! {
     /// How many records this thread has begun to decode, so unit tests can
     /// count the reads a pass over the log makes.
     pub(crate) static RECORD_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-
-    /// What this thread runs before each `read_range`.
-    pub(crate) static BEFORE_READ_RANGE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// What an open-time scan of the log found and (if a torn tail was recovered)
@@ -566,9 +562,6 @@ impl RecordLog {
     /// Fill `bytes` from the log at `offset`. No checksum covers a part of a
     /// record, so the caller checks what it reads.
     pub(crate) fn read_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
-        #[cfg(test)]
-        BEFORE_READ_RANGE.with(|run| run.borrow().iter().for_each(|run| run()));
-
         let mut file = self.file.write();
         // As in `read_one`, what isn't synced comes from memory.
         let unsynced = self.unsynced.lock();

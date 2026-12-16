@@ -43,42 +43,14 @@ pub(super) struct SharedCache<T> {
     /// here never keeps a value alive, it only lets another key find a value
     /// some LRU entry (or reader) still holds.
     by_offset: HashMap<u64, Weak<T>>,
-    size_of: fn(&T) -> usize,
-    /// The sizes of the entries' values together, at most `max_size`. A value
-    /// that several keys hold counts for each.
-    size: usize,
-    max_size: usize,
 }
 
 impl<T> SharedCache<T> {
     pub(super) fn new(capacity: NonZeroUsize) -> Self {
-        Self::bounded(capacity, usize::MAX, |_| 0)
-    }
-
-    pub(super) fn bounded(capacity: NonZeroUsize, max_size: usize, size_of: fn(&T) -> usize) -> Self {
         Self {
             entries: LruCache::new(capacity),
             by_offset: HashMap::new(),
-            size_of,
-            size: 0,
-            max_size,
         }
-    }
-
-    fn insert(&mut self, key: String, value: Arc<T>, head_offset: u64) {
-        self.size += (self.size_of)(&value);
-        let replaced = self.entries.push(key, Entry { value, head_offset });
-        self.size -= replaced.map_or(0, |(_, entry)| (self.size_of)(&entry.value));
-        while self.size > self.max_size {
-            let Some((_, oldest)) = self.entries.pop_lru() else { break };
-            self.size -= (self.size_of)(&oldest.value);
-        }
-    }
-
-    fn remove(&mut self, key: &str) -> Option<Entry<T>> {
-        let entry = self.entries.pop(key)?;
-        self.size -= (self.size_of)(&entry.value);
-        Some(entry)
     }
 
     /// The value for `key` at `head_offset`: `key`'s own entry if it is at
@@ -93,7 +65,13 @@ impl<T> SharedCache<T> {
             // Stale entry; replaced below if another key has the value.
         }
         let value = self.live_at(head_offset)?;
-        self.insert(key.to_string(), Arc::clone(&value), head_offset);
+        self.entries.put(
+            key.to_string(),
+            Entry {
+                value: Arc::clone(&value),
+                head_offset,
+            },
+        );
         Some(value)
     }
 
@@ -120,15 +98,10 @@ impl<T> SharedCache<T> {
         self.by_offset.get(&head_offset).and_then(Weak::upgrade)
     }
 
-    /// Store `value` as `key`'s entry at `head_offset`, unless it is larger
-    /// than the whole cache may be.
+    /// Store `value` as `key`'s entry at `head_offset`.
     pub(super) fn put(&mut self, key: String, head_offset: u64, value: Arc<T>) {
-        if (self.size_of)(&value) > self.max_size {
-            self.remove(&key);
-            return;
-        }
         self.by_offset.insert(head_offset, Arc::downgrade(&value));
-        self.insert(key, value, head_offset);
+        self.entries.put(key, Entry { value, head_offset });
         self.prune();
     }
 
@@ -137,7 +110,7 @@ impl<T> SharedCache<T> {
     pub(super) fn adopt(&mut self, key: String, head_offset: u64) -> bool {
         match self.live_at(head_offset) {
             Some(value) => {
-                self.insert(key, value, head_offset);
+                self.entries.put(key, Entry { value, head_offset });
                 true
             }
             None => false,
@@ -146,7 +119,7 @@ impl<T> SharedCache<T> {
 
     /// Remove `key`'s entry.
     pub(super) fn pop(&mut self, key: &str) {
-        self.remove(key);
+        self.entries.pop(key);
     }
 
     /// Remove and return the value `key` should derive its next value from
@@ -157,7 +130,7 @@ impl<T> SharedCache<T> {
     /// other key or reader holds the value — `Arc::make_mut` then updates it
     /// without cloning.
     pub(super) fn take(&mut self, key: &str, head_offset: u64) -> Option<Arc<T>> {
-        match self.remove(key) {
+        match self.entries.pop(key) {
             Some(entry) if entry.head_offset == head_offset => Some(entry.value),
             _ => self.live_at(head_offset),
         }
@@ -182,7 +155,7 @@ impl<T> SharedCache<T> {
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
-            self.remove(&key);
+            self.entries.pop(&key);
         }
     }
 
@@ -193,7 +166,6 @@ impl<T> SharedCache<T> {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.by_offset.clear();
-        self.size = 0;
     }
 
     /// Forget offsets whose value is gone. Amortized: runs when the offset
@@ -384,7 +356,8 @@ impl StateItems {
         text.reserve(self.entries(start, end).map(|item| len_of(item) + 1).sum());
         let mut spans = Vec::with_capacity(end.min(self.len).saturating_sub(start));
         // The part of the log read last, and where it starts there.
-        let (mut read, mut read_at) = (Vec::new(), 0);
+        let mut read: Vec<u8> = Vec::new();
+        let mut read_at = 0;
         for (i, item) in self.entries(start, end).enumerate() {
             if i > 0 {
                 text.push(b',');
@@ -432,16 +405,6 @@ impl StateItems {
                 chunk.field_values(pointer, kind, |text| self.read_into(i * CHUNK, (i + 1) * CHUNK, text))
             })
             .collect()
-    }
-
-    /// How many bytes of items are in memory.
-    #[cfg(test)]
-    pub(super) fn held_bytes(&self) -> usize {
-        let held = |item: &Item| match item {
-            Item::Held(bytes) => bytes.len(),
-            Item::Logged { .. } => 0,
-        };
-        self.entries(0, self.len).map(held).sum()
     }
 
     pub(super) fn is_canonical(&self) -> bool {
@@ -669,30 +632,6 @@ mod tests {
             cache.put("1:s".to_string(), offset, Arc::new(vec![0]));
         }
         assert!(cache.by_offset.len() <= 2 * 4 + 17);
-    }
-
-    #[test]
-    fn a_bounded_cache_keeps_the_latest_values_that_fit() {
-        let mut cache: SharedCache<Vec<u8>> = SharedCache::bounded(cap(100), 10, Vec::len);
-        for (key, offset, len) in [("a", 1, 4), ("b", 2, 4), ("c", 3, 4)] {
-            cache.put(key.to_string(), offset, Arc::new(vec![0; len]));
-        }
-        assert!(cache.get("a", 1).is_none());
-        assert!(cache.get("b", 2).is_some() && cache.get("c", 3).is_some());
-        // Too large to keep: it pushes nothing out, and its key's old value goes.
-        cache.put("b".to_string(), 4, Arc::new(vec![0; 11]));
-        assert!(cache.get("b", 4).is_none() && cache.get("b", 2).is_none());
-        assert!(cache.get("c", 3).is_some());
-        assert_eq!(cache.size, 4);
-        // Every way out of the cache gives the room back.
-        assert!(cache.get("d", 3).is_some());
-        assert_eq!(cache.size, 8);
-        cache.rekey("d", 3, 5);
-        cache.pop("c");
-        cache.put("d".to_string(), 6, Arc::new(vec![0; 10]));
-        assert_eq!((cache.size, cache.len()), (10, 1));
-        cache.pop_prefix("d");
-        assert_eq!((cache.size, cache.len()), (0, 0));
     }
 
     /// Every operation on `StateItems` must agree with the same operation on

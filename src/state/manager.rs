@@ -61,10 +61,6 @@ fn replaced_item_count(data: &[u8]) -> Option<usize> {
     }
 }
 
-/// The most bytes of materialized states that the byte cache keeps. A larger
-/// value is read from the log each time.
-const MAX_CACHED_BYTES: usize = 64 << 20;
-
 /// What `StateManager::lookup_state_items` found for a state.
 enum ItemsLookup {
     /// The state has no value on the branch.
@@ -463,7 +459,7 @@ impl StateManager {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
             index: Tracked::new(StateIndex::default()),
-            cache: RwLock::new(SharedCache::bounded(cache_size, MAX_CACHED_BYTES, |value| value.data.len())),
+            cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
@@ -497,7 +493,7 @@ impl StateManager {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
             index: Tracked::new(StateIndex::default()),
-            cache: RwLock::new(SharedCache::bounded(cache_size, MAX_CACHED_BYTES, |value| value.data.len())),
+            cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
@@ -998,8 +994,7 @@ impl StateManager {
             .map(|state| Arc::try_unwrap(state).map_or_else(|shared| shared.data.clone(), |own| own.data)))
     }
 
-    /// `get_state` without the final copy: the cached bytes themselves, for a
-    /// value that is cached.
+    /// `get_state` without the final copy, for a value that is cached.
     fn get_state_shared(
         &self,
         branch_id: BranchId,
@@ -1021,12 +1016,19 @@ impl StateManager {
             return Ok(Some(cached));
         }
 
-        // The per-item form may be current when the bytes are not (it is
-        // kept across writes, the bytes are dropped). Joining canonical
-        // items yields exactly the bytes a reconstruction would serialize,
-        // without decoding the chain. Not cached: a full copy per branch is
-        // what this avoids.
-        let items = self.items_cache.read().peek(&cache_key, head.head_offset);
+        // A list is read by item, unless a snapshot at the head holds it whole.
+        // Joining canonical items yields exactly the bytes a reconstruction
+        // would serialize. Not cached: a full copy per branch is what this
+        // avoids.
+        let log = self
+            .log
+            .as_ref()
+            .ok_or_else(|| StoreError::NotInitialized)?;
+        let mut items = self.items_cache.read().peek(&cache_key, head.head_offset);
+        let is_list = matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. }));
+        if items.is_none() && is_list && head.last_full_snapshot_offset != Some(head.head_offset) {
+            items = self.read_logged_items(log, &cache_key, head.head_offset)?;
+        }
         if let Some(items) = items.filter(|items| items.is_canonical()) {
             return Ok(Some(Arc::new(StateBytes {
                 data: items.to_json(0, items.len())?,
@@ -1035,29 +1037,7 @@ impl StateManager {
         }
 
         // Cache miss - reconstruct from disk
-        let log = self
-            .log
-            .as_ref()
-            .ok_or_else(|| StoreError::NotInitialized)?;
-
-        // A list that changed since it was written whole is read by item, and
-        // the items are kept: a value too large for the byte cache isn't
-        // decoded again for the next read.
-        let written_whole = head.last_full_snapshot_offset == Some(head.head_offset);
-        let is_list = matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. }));
-        let items = if is_list && !written_whole {
-            super::logged_items::read(log, head.head_offset)?.filter(|items| items.is_canonical())
-        } else {
-            None
-        };
-        let (data, canonical) = if let Some(items) = items {
-            self.reconstructions.fetch_add(1, Ordering::Relaxed);
-            let items = Arc::new(items);
-            self.items_cache.write().put(cache_key.clone(), head.head_offset, Arc::clone(&items));
-            (items.to_json(0, items.len())?, true)
-        } else {
-            self.reconstruct_from_disk(log, head.head_offset)?
-        };
+        let (data, canonical) = self.reconstruct_from_disk(log, head.head_offset)?;
         let value = Arc::new(StateBytes { data, canonical });
 
         // Cache the result
@@ -1175,6 +1155,23 @@ impl StateManager {
         }
     }
 
+    /// Read where the log holds each item of the list at a head, and cache that.
+    /// `None` as for [`logged_items::read`](super::logged_items::read).
+    fn read_logged_items(
+        &self,
+        log: &Arc<RecordLog>,
+        cache_key: &str,
+        head_offset: u64,
+    ) -> Result<Option<Arc<StateItems>>> {
+        let Some(items) = super::logged_items::read(log, head_offset)? else {
+            return Ok(None);
+        };
+        self.reconstructions.fetch_add(1, Ordering::Relaxed);
+        let items = Arc::new(items);
+        self.items_cache.write().put(cache_key.to_string(), head_offset, Arc::clone(&items));
+        Ok(Some(items))
+    }
+
     /// The cached items at a head. The cache is unlocked when this returns:
     /// every state write takes that lock, and reading the items reads the log.
     fn cached_items(&self, cache_key: &str, head_offset: u64) -> Option<Arc<StateItems>> {
@@ -1201,46 +1198,41 @@ impl StateManager {
         #[cfg(test)]
         self.run_test_hook("items lookup: head read");
 
-        // Read where the log holds each item. A value whose bytes are cached
-        // is small and is split instead, as is one that isn't a list or that
-        // `logged_items` can't read.
-        let cached = self.cache.write().get(&cache_key, head.head_offset).is_some();
-        let logged = match &self.log {
-            Some(log) if !cached => super::logged_items::read(log, head.head_offset)?,
-            _ => None,
-        };
-        let items = if let Some(items) = logged {
-            self.reconstructions.fetch_add(1, Ordering::Relaxed);
-            items
-        } else {
-            let state = match self.get_state_shared(branch_id, state_id)? {
-                Some(s) => s,
-                None => return Ok(ItemsLookup::NoValue),
-            };
-
-            if state.data.is_empty() {
-                StateItems::from_items(std::iter::empty(), state.canonical)
-            } else {
-                let raw: Vec<&serde_json::value::RawValue> = match serde_json::from_slice(&state.data) {
-                    Ok(raw) => raw,
-                    // serde_json reports a value of another type (an object, a
-                    // string, ...) where it wanted a sequence as a data error, as
-                    // soon as it sees the value's first byte, so malformed bytes
-                    // that start like one (`{`, `123abc`) are a data error too.
-                    // Only bytes that hold one JSON value are a value that isn't
-                    // an array; the rest are malformed, which is an error.
-                    Err(e) if e.classify() == serde_json::error::Category::Data => {
-                        if let Err(malformed) =
-                            serde_json::from_slice::<&serde_json::value::RawValue>(&state.data)
-                        {
-                            return Err(StoreError::Deserialization(malformed.to_string()));
-                        }
-                        return Ok(ItemsLookup::NotArray(e.to_string()));
-                    }
-                    Err(e) => return Err(StoreError::Deserialization(e.to_string())),
-                };
-                StateItems::from_items(raw.iter().map(|r| r.get().as_bytes()), state.canonical)
+        if let Some(log) = &self.log {
+            if let Some(items) = self.read_logged_items(log, &cache_key, head.head_offset)? {
+                return Ok(ItemsLookup::Items(items));
             }
+        }
+
+        // Not a list, or one whose items `logged_items` can't place: split
+        // the value itself.
+        let state = match self.get_state_shared(branch_id, state_id)? {
+            Some(s) => s,
+            None => return Ok(ItemsLookup::NoValue),
+        };
+
+        let items = if state.data.is_empty() {
+            StateItems::from_items(std::iter::empty(), state.canonical)
+        } else {
+            let raw: Vec<&serde_json::value::RawValue> = match serde_json::from_slice(&state.data) {
+                Ok(raw) => raw,
+                // serde_json reports a value of another type (an object, a
+                // string, ...) where it wanted a sequence as a data error, as
+                // soon as it sees the value's first byte, so malformed bytes
+                // that start like one (`{`, `123abc`) are a data error too.
+                // Only bytes that hold one JSON value are a value that isn't
+                // an array; the rest are malformed, which is an error.
+                Err(e) if e.classify() == serde_json::error::Category::Data => {
+                    if let Err(malformed) =
+                        serde_json::from_slice::<&serde_json::value::RawValue>(&state.data)
+                    {
+                        return Err(StoreError::Deserialization(malformed.to_string()));
+                    }
+                    return Ok(ItemsLookup::NotArray(e.to_string()));
+                }
+                Err(e) => return Err(StoreError::Deserialization(e.to_string())),
+            };
+            StateItems::from_items(raw.iter().map(|r| r.get().as_bytes()), state.canonical)
         };
         let items = Arc::new(items);
 
@@ -3058,76 +3050,6 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&item.unwrap()).unwrap();
             assert_eq!(v, full_arr[i]);
         }
-    }
-
-    /// Write to `items` with the encoding the store uses. `append_state_update`
-    /// writes the older JSON form, whose items are always held in memory.
-    fn write_encoded(log: &RecordLog, manager: &StateManager, prev: Option<u64>, operation: StateOperation) -> u64 {
-        let update = StateUpdateRecord {
-            record_id: crate::types::RecordId(0),
-            global_sequence: Sequence(1),
-            state_id: "items".into(),
-            prev_update_offset: prev,
-            operation,
-            timestamp: Timestamp::now(),
-        };
-        let (payload, encoding) = update.encode().unwrap();
-        let input = RecordInput { encoding, ..RecordInput::raw("state_update", payload) };
-        let (_, offset) = log.append(input, TEST_BRANCH, Sequence(1)).unwrap();
-        manager.record_update(TEST_BRANCH, "items", offset, &update.operation).unwrap();
-        offset
-    }
-
-    /// Every state write takes the item cache's lock, so a read that held it
-    /// while it read the log would make them all wait.
-    #[test]
-    fn the_item_cache_is_unlocked_while_the_log_is_read() {
-        use crate::records::log::BEFORE_READ_RANGE;
-        let (_dir, log, manager) = setup_test();
-        let first = write_encoded(&log, &manager, None, StateOperation::Append(b"1".to_vec()));
-        write_encoded(&log, &manager, Some(first), StateOperation::Append(b"2".to_vec()));
-        let manager = Arc::new(manager);
-        let reads = Arc::new(AtomicU64::new(0));
-        let (seen, counted) = (Arc::clone(&manager), Arc::clone(&reads));
-        BEFORE_READ_RANGE.set(Some(Box::new(move || {
-            assert!(seen.items_cache.try_write().is_some(), "the item cache is locked");
-            counted.fetch_add(1, Ordering::Relaxed);
-        })));
-        let read = |get: &dyn Fn()| {
-            manager.cache.write().clear();
-            let before = reads.load(Ordering::Relaxed);
-            get();
-            assert_ne!(reads.load(Ordering::Relaxed), before, "nothing was read");
-        };
-        manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
-        read(&|| assert_eq!(manager.get_state(TEST_BRANCH, "items").unwrap().unwrap(), b"[1,2]"));
-        read(&|| assert_eq!(manager.get_state_item(TEST_BRANCH, "items", 0).unwrap().unwrap(), b"1"));
-        read(&|| assert_eq!(manager.get_state_items_by_ordinal(TEST_BRANCH, "items", &[1]).unwrap(), [Some(b"2".to_vec())]));
-        BEFORE_READ_RANGE.set(None);
-    }
-
-    /// Only an item that was written since the list was read, or that the log
-    /// spells in another way than the value does, is in memory.
-    #[test]
-    fn a_list_read_from_the_log_holds_only_what_the_log_does_not() {
-        let (_dir, log, manager) = setup_test();
-        let mut prev = None;
-        let mut write = |operation| prev = Some(write_encoded(&log, &manager, prev, operation));
-        let held = || manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap().held_bytes();
-        write(StateOperation::Snapshot(br#"[ {"a":1}, "b" ,3]"#.to_vec()));
-        assert_eq!(held(), 0);
-        manager.clear_cache();
-        write(StateOperation::AppendMany(vec![b"[4]".to_vec(), b"[ 5 ]".to_vec()]));
-        assert_eq!(held(), "[5]".len());
-        write(StateOperation::Append(b"\"six\"".to_vec()));
-        assert_eq!(held(), "[5]".len() + "\"six\"".len());
-        manager.clear_cache();
-        assert_eq!(held(), "[5]".len());
-        let items = manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
-        assert_eq!(items.to_json(0, 9).unwrap(), br#"[{"a":1},"b",3,[4],[5],"six"]"#);
-        assert_eq!(items.to_json(1, 3).unwrap(), br#"["b",3]"#);
-        log.sync().unwrap();
-        assert_eq!(items.to_json(0, 9).unwrap(), br#"[{"a":1},"b",3,[4],[5],"six"]"#);
     }
 
     #[test]
