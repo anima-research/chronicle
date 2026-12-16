@@ -559,6 +559,13 @@ impl RecordLog {
         offset + (LOG_MAGIC.len() + 2 + 4 * 8 + 2 + record.record_type.len() + 1 + 4) as u64
     }
 
+    /// Read the log file at `offset` into `bytes`, for a caller that only wants
+    /// the system to have those pages in memory.
+    #[cfg(unix)]
+    pub(crate) fn warm(&self, offset: u64, bytes: &mut [u8]) {
+        let _ = std::os::unix::fs::FileExt::read_at(&*self.file.read(), bytes, offset);
+    }
+
     /// Fill `bytes` from the log at `offset`. No checksum covers a part of a
     /// record, so the caller checks what it reads.
     pub(crate) fn read_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
