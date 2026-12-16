@@ -341,11 +341,6 @@ impl StateItems {
         Ok(Some(item))
     }
 
-    /// Each item's raw JSON bytes, in order.
-    pub fn iter(&self) -> impl Iterator<Item = Result<Vec<u8>>> + '_ {
-        (0..self.len).filter_map(|index| self.get(index).transpose())
-    }
-
     /// Items `start..end`, clamped to the length, as a JSON array.
     pub fn to_json(&self, start: usize, end: usize) -> Result<Vec<u8>> {
         let mut json = vec![b'['];
@@ -543,7 +538,7 @@ mod tests {
     }
 
     fn contents(items: &StateItems) -> Vec<String> {
-        items.iter().map(|b| String::from_utf8(b.unwrap()).unwrap()).collect()
+        (0..items.len()).map(|i| String::from_utf8(at(items, i)).unwrap()).collect()
     }
 
     #[test]

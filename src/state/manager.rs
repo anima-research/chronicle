@@ -3043,9 +3043,9 @@ mod tests {
         // Item bytes must reparse to exactly what the full state contains
         let full = manager.get_state(TEST_BRANCH, "items").unwrap().unwrap();
         let full_arr: Vec<serde_json::Value> = serde_json::from_slice(&full).unwrap();
-        for (i, item) in items.iter().enumerate() {
-            let v: serde_json::Value = serde_json::from_slice(&item.unwrap()).unwrap();
-            assert_eq!(v, full_arr[i]);
+        for (i, expected) in full_arr.iter().enumerate() {
+            let v: serde_json::Value = serde_json::from_slice(&items.get(i).unwrap().unwrap()).unwrap();
+            assert_eq!(v, *expected);
         }
     }
 
