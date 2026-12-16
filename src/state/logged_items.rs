@@ -74,13 +74,13 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
             Operation::DeltaSnapshot(_) => Reach::SinceSnapshot,
             _ => Reach::Change,
         };
+        changed |= !matches!(reach, Reach::Whole);
         // The walk leaves this one out: the newer snapshot holds its items.
         let left_out = covered && matches!(reach, Reach::Change);
         let step = |value| Step { prev: update.prev_update_offset, reach, value };
         if left_out {
             return Ok(step(None));
         }
-        changed |= !matches!(reach, Reach::Whole);
 
         let payload = RecordLog::payload_offset(record, offset);
         let item = |text: &[u8]| -> Option<Item> {
