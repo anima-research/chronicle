@@ -204,10 +204,6 @@ const MAX_READ: u64 = 4 << 20;
 /// appended one at a time have the rest of their records between them.
 const MAX_GAP: u64 = 16 << 10;
 
-/// How many items a read warms the disk cache for at a time.
-#[cfg(unix)]
-const STRETCH: usize = 4 * CHUNK;
-
 /// One item of a [`StateItems`].
 #[derive(Clone, Debug)]
 pub(super) enum Item {
@@ -358,36 +354,6 @@ impl StateItems {
         (start.min(end)..end).map(move |i| &self.chunks[i / CHUNK].items[i % CHUNK])
     }
 
-    /// Read the log under items `start..end` with several threads and drop the
-    /// bytes, if they lie in many places. The read that follows finds them in
-    /// the disk cache, where alone it waits for one place after the other. It
-    /// also reports what fails here.
-    #[cfg(unix)]
-    fn warm(&self, start: usize, end: usize) {
-        let mut places: Vec<Range<u64>> = Vec::new();
-        for item in self.entries(start, end) {
-            let Item::Logged { offset, len, .. } = item else { continue };
-            let item_end = offset + u64::from(*len);
-            match places.last_mut() {
-                Some(last) if *offset >= last.end && offset - last.end <= MAX_GAP => last.end = item_end,
-                _ => places.push(*offset..item_end),
-            }
-        }
-        let (Some(log), true) = (&self.log, places.len() > 1000) else { return };
-        std::thread::scope(|scope| {
-            for part in places.chunks(places.len().div_ceil(8)) {
-                let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let mut scratch = vec![0; 64 << 10];
-                    for place in part {
-                        // A long place needs no more: the rest follows in order.
-                        let len = scratch.len().min((place.end - place.start) as usize);
-                        log.warm(place.start, &mut scratch[..len]);
-                    }
-                });
-            }
-        });
-    }
-
     /// Append items `start..end`, clamped to the length, to `text` with commas
     /// between them. Returns where each one is in it.
     fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
@@ -397,10 +363,6 @@ impl StateItems {
         let mut read: Vec<u8> = Vec::new();
         let mut read_at = 0;
         for (i, item) in self.entries(start, end).enumerate() {
-            #[cfg(unix)]
-            if i % STRETCH == 0 {
-                self.warm(start + i, end.min(start + i + STRETCH));
-            }
             if i > 0 {
                 text.push(b',');
             }

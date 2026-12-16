@@ -82,11 +82,18 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
             return Ok(step(None));
         }
 
+        // The whole list takes a read of the log for each place it lies in, so
+        // items with few beside them stay in memory.
+        let lone = match &update.operation {
+            Operation::Append(_) | Operation::Edit { .. } => true,
+            Operation::AppendMany(texts) => texts.len() < 16,
+            _ => false,
+        };
         let payload = RecordLog::payload_offset(record, offset);
         let item = |text: &[u8]| -> Option<Item> {
             if changed {
                 let own = reserialized(text)?;
-                if own != text {
+                if lone || own != text {
                     return Some(Item::Held(own.into()));
                 }
             }
