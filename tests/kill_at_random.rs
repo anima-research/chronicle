@@ -367,11 +367,7 @@ fn kill(root: &Path, seed: u64, from: u64, reopening: bool, after: Duration) -> 
 
 #[test]
 fn a_writer_killed_at_any_moment_loses_no_call_that_returned() {
-    let number = |name: &str, default: u64| {
-        std::env::var(name).map_or(default, |value| value.parse().unwrap())
-    };
-    let first = number("CHRONICLE_KILL_FIRST_SEED", 1);
-    for seed in first..first + number("CHRONICLE_KILL_SEEDS", 2) {
+    for seed in 1..=2 {
         let root = TempDir::new().unwrap();
         let large = seed % 2 == 0;
         create(&root.path().join("store"), large);
@@ -380,7 +376,7 @@ fn a_writer_killed_at_any_moment_loses_no_call_that_returned() {
         let mut random = Random(!seed);
         let mut model = Model::new();
         let mut at = 0;
-        for round in 0..number("CHRONICLE_KILL_ROUNDS", 15) {
+        for round in 0..15 {
             let after = Duration::from_micros(random.below(longest) as u64);
             let returned = kill(root.path(), seed, at, false, after);
             for _ in 0..random.below(3) {
