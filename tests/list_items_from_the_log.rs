@@ -59,7 +59,7 @@ fn items_are_the_ones_the_whole_value_holds() {
                 1 => StateOperation::Snapshot(if next(2) == 0 { Vec::new() } else { b"[1, {\"x\" :2}]".to_vec() }),
                 2 | 3 if len > 0 => StateOperation::Edit { index: next(len), new_value: item(next(7)) },
                 4 => StateOperation::Redact { start: next(len + 2), end: next(len + 4) },
-                5..=7 => StateOperation::AppendMany((0..=next(4)).map(|k| item(k + step)).collect()),
+                5..=7 => StateOperation::AppendMany((0..=next(20)).map(|k| item(k + step)).collect()),
                 _ => StateOperation::Append(item(next(7))),
             };
             store.update_state("s", operation).unwrap();
@@ -92,19 +92,21 @@ fn one_read_takes_items_across_records_and_the_synced_end() {
     store
         .register_state(StateRegistration { id: "other".into(), strategy: StateStrategy::Snapshot, initial_value: None })
         .unwrap();
+    let list = |from: usize, to: usize| format!("[{}]", (from..to).map(|i| format!("\"item {i}\"")).collect::<Vec<_>>().join(","));
     for i in 0..40 {
-        store.update_state("s", StateOperation::Append(format!("\"item {i}\"").into_bytes())).unwrap();
+        let items = (i * 16..(i + 1) * 16).map(|k| format!("\"item {k}\"").into_bytes()).collect();
+        store.append_many_to_state("s", items).unwrap();
         store.update_state("other", StateOperation::Set(vec![b'7'; 1 + i * 997])).unwrap();
-        if i == 20 {
+        // Near enough to the next items that one read takes both.
+        if i == 10 {
             store.sync().unwrap();
         }
     }
-    let expected = format!("[{}]", (0..40).map(|i| format!("\"item {i}\"")).collect::<Vec<_>>().join(","));
     store.clear_state_caches();
-    assert_eq!(store.get_state("s").unwrap().unwrap(), expected.as_bytes());
-    assert_eq!(store.get_state_slice("s", 19, 3).unwrap().unwrap(), b"[\"item 19\",\"item 20\",\"item 21\"]");
+    assert_eq!(store.get_state("s").unwrap().unwrap(), list(0, 640).as_bytes());
+    assert_eq!(store.get_state_slice("s", 175, 2).unwrap().unwrap(), list(175, 177).as_bytes());
     store.sync().unwrap();
-    assert_eq!(store.get_state_slice("s", 0, 40).unwrap().unwrap(), expected.as_bytes());
+    assert_eq!(store.get_state_slice("s", 0, 640).unwrap().unwrap(), list(0, 640).as_bytes());
 }
 
 #[test]
@@ -113,6 +115,7 @@ fn an_item_damaged_after_the_list_was_read_is_an_error() {
     let store = list_store(&dir);
     let items = (0..40).map(|i| format!("\"needle-{i:02}\"").into_bytes()).collect();
     store.append_many_to_state("s", items).unwrap();
+    store.update_state("s", StateOperation::Append(b"\"needle-40\"".to_vec())).unwrap();
     store.sync().unwrap();
     store.clear_state_caches();
     assert_eq!(store.get_state_item("s", 3).unwrap().unwrap(), b"\"needle-03\"");
@@ -121,16 +124,21 @@ fn an_item_damaged_after_the_list_was_read_is_an_error() {
     let mut log = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
     let mut bytes = Vec::new();
     log.read_to_end(&mut bytes).unwrap();
-    let at = bytes.windows(9).position(|window| window == b"needle-17").unwrap();
-    log.seek(SeekFrom::Start(at as u64)).unwrap();
-    log.write_all(b"n").unwrap();
+    let mut write = |item: &[u8], byte: &[u8]| {
+        let at = bytes.windows(9).position(|window| window == item).unwrap();
+        log.seek(SeekFrom::Start(at as u64)).unwrap();
+        log.write_all(byte).unwrap();
+    };
+    write(b"needle-17", b"n");
     assert!(store.get_state_item("s", 17).is_ok(), "the same byte again is no damage");
-    log.seek(SeekFrom::Start(at as u64)).unwrap();
-    log.write_all(b"N").unwrap();
+    write(b"needle-17", b"N");
+    write(b"needle-40", b"N");
 
     let damaged = |result: Result<(), StoreError>| assert!(matches!(result, Err(StoreError::ChecksumMismatch { .. })), "{result:?}");
     damaged(store.get_state_item("s", 17).map(drop));
     damaged(store.get_state_slice("s", 10, 20).map(drop));
     assert_eq!(store.get_state_item("s", 18).unwrap().unwrap(), b"\"needle-18\"");
     assert_eq!(store.get_state_slice("s", 18, 2).unwrap().unwrap(), b"[\"needle-18\",\"needle-19\"]");
+    // It lies alone in the log, so the list holds its bytes.
+    assert_eq!(store.get_state_item("s", 40).unwrap().unwrap(), b"\"needle-40\"");
 }
