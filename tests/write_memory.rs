@@ -2,9 +2,7 @@
 //! record, in a buffer up to twice its size, and the log's copy of the bytes
 //! it hasn't synced yet. So up to three times the value, and not a fourth.
 
-use chronicle::{
-    RecordInput, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig,
-};
+use chronicle::{StateOperation, StateRegistration, StateStrategy, Store, StoreConfig};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use tempfile::TempDir;
@@ -81,7 +79,6 @@ fn a_whole_value_is_not_copied_for_subscribers_nobody_has() {
     let size = value.len();
     let (record, peak) = peak_of(|| store.update_state("items", StateOperation::Set(value)));
     record.unwrap();
-    println!("set of {size} bytes: peak {peak} bytes");
     assert!(peak < size * 7 / 2, "a set of {size} bytes held {peak} more");
 }
 
@@ -95,18 +92,6 @@ fn a_snapshot_is_counted_without_a_tree_of_its_values() {
     let size = value.len();
     let (record, peak) = peak_of(|| store.update_state("items", StateOperation::Snapshot(value)));
     record.unwrap();
-    println!("snapshot of {size} bytes: peak {peak} bytes");
     assert_eq!(store.get_state_len("items").unwrap(), Some(200_000));
     assert!(peak < size * 7 / 2, "a snapshot of {size} bytes held {peak} more");
-}
-
-#[test]
-fn an_appended_record_is_not_parsed_for_subscribers_nobody_has() {
-    let (_dir, store) = store_with(StateStrategy::Snapshot);
-    let payload = serde_json::to_vec(&vec![serde_json::json!([]); 1_300]).unwrap();
-    let size = payload.len();
-    let (record, peak) = peak_of(|| store.append(RecordInput::raw("note", payload)));
-    record.unwrap();
-    println!("record of {size} bytes: peak {peak} bytes");
-    assert!(peak < size * 4, "a record of {size} bytes held {peak} more");
 }

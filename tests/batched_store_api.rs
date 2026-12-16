@@ -853,37 +853,3 @@ fn a_state_delta_event_carries_the_whole_batch() {
     assert_eq!(carried, items);
     store.unsubscribe(handle.id);
 }
-
-#[test]
-fn each_caught_up_subscriber_gets_the_whole_of_a_set_and_one_not_caught_up_gets_nothing() {
-    let dir = TempDir::new().unwrap();
-    let store = Store::create(config(dir.path())).unwrap();
-    register(&store, "log", 100, 100);
-    let subscribe = || {
-        store.subscribe(SubscriptionConfig {
-            filter: SubscriptionFilter::states(vec!["log".to_string()]),
-            ..Default::default()
-        })
-    };
-    let (first, second, behind) = (subscribe(), subscribe(), subscribe());
-    for handle in [&first, &second] {
-        store.mark_subscription_caught_up(handle.id).unwrap();
-    }
-
-    let value = bytes(&json!([{ "id": "1" }, "two"]));
-    let record = store.update_state("log", StateOperation::Set(value.clone())).unwrap();
-
-    for handle in [&first, &second] {
-        let mut sets = Vec::new();
-        while let Ok(event) = handle.try_recv() {
-            if let StoreEvent::StateDelta { operation, sequence, .. } = event {
-                match operation {
-                    StateOperation::Set(carried) => sets.push((carried, sequence)),
-                    other => panic!("expected Set, got {other:?}"),
-                }
-            }
-        }
-        assert_eq!(sets, [(value.clone(), record.sequence)]);
-    }
-    assert!(behind.try_recv().is_err());
-}

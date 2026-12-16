@@ -217,24 +217,26 @@ impl<'de> serde::Deserialize<'de> for TopLevelLen {
     }
 }
 
-/// The length of a JSON array or object given as bytes, or `None` if `data`
-/// is not a well-formed one. A boundary scan only: no `Value` tree is built,
-/// so counting a large snapshot costs passes over its bytes and no allocation.
-pub(crate) fn top_level_len(data: &[u8]) -> Option<TopLevelLen> {
-    // The scan steps over strings without checking that they are UTF-8, which
-    // a read of the items does.
-    serde_json::from_str(std::str::from_utf8(data).ok()?).ok()
+/// Length of a JSON array given as bytes, or `None` if `data` is not a
+/// well-formed JSON array. A boundary scan only: no `Value` tree is built, so
+/// counting a large snapshot costs a pass over its bytes and no allocation.
+pub(crate) fn json_array_len(data: &[u8]) -> Option<usize> {
+    match serde_json::from_slice::<TopLevelLen>(data) {
+        Ok(t) if t.is_array => Some(t.len),
+        _ => None,
+    }
 }
 
-/// `top_level_len` of an array; `None` for an object too.
-pub(crate) fn json_array_len(data: &[u8]) -> Option<usize> {
-    top_level_len(data).filter(|t| t.is_array).map(|t| t.len)
+/// Length of a full snapshot's JSON array or object, or `None` if its items
+/// can't be read: the scan alone steps over strings that aren't UTF-8.
+pub(crate) fn snapshot_len(data: &[u8]) -> Option<TopLevelLen> {
+    serde_json::from_str(std::str::from_utf8(data).ok()?).ok()
 }
 
 /// The item count a full `Snapshot` stamps on a chain head: array elements
 /// for array-shaped states, entries for map-shaped ones, 0 for anything else.
 pub(crate) fn snapshot_item_count(data: &[u8]) -> usize {
-    top_level_len(data).map_or(0, |t| t.len)
+    snapshot_len(data).map_or(0, |t| t.len)
 }
 
 /// Item count of the array-shaped state that `materialize_operations(ops)`

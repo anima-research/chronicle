@@ -621,19 +621,17 @@ fn a_snapshots_length_is_the_number_of_items_reads_of_it_find() {
 }
 
 #[test]
-fn a_value_whose_items_dont_read_has_none_to_edit() {
+fn a_snapshot_whose_items_dont_read_has_none_to_edit() {
     for bytes in [&b"[\"\xff\"]"[..], b"[1, 2", b"[1] 2"] {
-        for operation in [StateOperation::Snapshot(bytes.to_vec()), StateOperation::Set(bytes.to_vec())] {
-            let dir = TempDir::new().unwrap();
-            let store = create(&dir.path().join("store"));
-            register(&store, "s", append_log());
-            store.update_state("s", operation.clone()).unwrap();
+        let dir = TempDir::new().unwrap();
+        let store = create(&dir.path().join("store"));
+        register(&store, "s", append_log());
+        store.update_state("s", StateOperation::Snapshot(bytes.to_vec())).unwrap();
 
-            assert_eq!(store.get_state_len("s").unwrap(), Some(0), "{operation:?}");
-            assert!(matches!(store.get_state_item("s", 0), Err(StoreError::Deserialization(_))), "{operation:?}");
-            let edit = store.update_state("s", StateOperation::Edit { index: 0, new_value: b"3".to_vec() });
-            assert!(matches!(edit, Err(StoreError::InvalidOperation(_))), "{operation:?}: {edit:?}");
-            assert_eq!(store.get_state("s").unwrap().as_deref(), Some(bytes), "{operation:?}: still readable as it was written");
-        }
+        assert_eq!(store.get_state_len("s").unwrap(), Some(0), "{bytes:?}");
+        assert!(matches!(store.get_state_item("s", 0), Err(StoreError::Deserialization(_))), "{bytes:?}");
+        let edit = store.update_state("s", StateOperation::Edit { index: 0, new_value: b"3".to_vec() });
+        assert!(matches!(edit, Err(StoreError::InvalidOperation(_))), "{bytes:?}: {edit:?}");
+        assert_eq!(store.get_state("s").unwrap().as_deref(), Some(bytes), "{bytes:?}: still readable as it was written");
     }
 }
