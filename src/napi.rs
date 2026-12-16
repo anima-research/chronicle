@@ -2046,10 +2046,8 @@ impl JsStore {
     }
 
     /// Flush pending record/state contents and publish metadata checkpoints.
-    /// Once `state.bin` and `state-indexes.bin` pass 1 MiB together, it
-    /// publishes them only when the log has grown by their size, or by 64 MiB,
-    /// since the last time, after a field index was registered, or when one
-    /// is gone. Until then an open replays the updates from the log.
+    /// Large checkpoints (over 1 MiB) wait until the log has grown by their
+    /// size, and until then an open replays the updates from the log.
     /// `close()` always publishes them.
     /// A failure to save field indexes is only logged, since they are derived.
     /// Once an fsync of the record log has failed, this call's own or a

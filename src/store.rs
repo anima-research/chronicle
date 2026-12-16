@@ -119,10 +119,6 @@ const MANIFEST_HEADER_LEN: u64 = STORE_MAGIC.len() as u64 + 1;
 /// `sync` saves them.
 const MIN_AMORTIZED_CHECKPOINT: u64 = 1 << 20;
 
-/// The most the log grows before a `sync` saves larger ones again, which
-/// bounds what an open replays.
-const MAX_UNSAVED_LOG: u64 = 64 << 20;
-
 /// Admission state protected by the store's write mutex.
 #[derive(Default)]
 struct WriteState {
@@ -3400,13 +3396,14 @@ impl Store {
     /// Sync all data to disk.
     ///
     /// Flushes the record log and publishes the metadata checkpoints
-    /// (`state.bin`, `state-indexes.bin` and `branches.bin`). Once the first
-    /// two pass 1 MiB together, a call publishes them only when the log has
-    /// grown by their size, or by 64 MiB, since the last time, as every save
-    /// rewrites them whole; until then the open replays the updates from the
-    /// log. A call after a field index was registered, which the log doesn't
-    /// hold, or once one of the files is gone or replaced, publishes them too.
-    /// [`Store::checkpoint`] and a drop always publish them. A failure to
+    /// (`state.bin`, `state-indexes.bin` and `branches.bin`). Every save
+    /// rewrites them whole, so once the first two pass 1 MiB together, a call
+    /// publishes them only when the log has grown by their size since the
+    /// last time. Until then an open replays the updates from the log. What
+    /// the log doesn't hold is published by the next call all the same: a new
+    /// field index, a deleted branch's heads leaving `state.bin`, and a file
+    /// that is gone or replaced. [`Store::checkpoint`] and a drop always
+    /// publish. A failure to
     /// save `state-indexes.bin` is only logged: field indexes are derived, and
     /// `register_state_field_index` rebuilds a missing or stale one.
     ///
@@ -3618,7 +3615,7 @@ impl Store {
         write.checkpoint_required = false;
         let saved = self.state.saved_len().unwrap_or(0);
         write.checkpoint_due = if purged == 0 && saved > MIN_AMORTIZED_CHECKPOINT {
-            self.log.size() + saved.min(MAX_UNSAVED_LOG)
+            self.log.size() + saved
         } else {
             0
         };
