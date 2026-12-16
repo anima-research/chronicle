@@ -5,7 +5,7 @@ use super::cache::{reserialized, Item, StateItems};
 use super::chain_walk::{ChainWalk, Reach, Step};
 use crate::error::Result;
 use crate::records::RecordLog;
-use crate::types::{PayloadEncoding, Record};
+use crate::types::PayloadEncoding;
 use serde::Deserialize;
 use serde_bytes::Bytes;
 use serde_json::value::RawValue;
