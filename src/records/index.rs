@@ -578,6 +578,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_longest_record_of_an_older_block_still_counts() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("records.idx");
+        let add_and_save = |index: &RecordIndex, n: u64, end: u64| {
+            index.add_record(&record(n), n * 100, end);
+            index.save(0);
+        };
+        let index = load(&path, 12);
+        add_and_save(&index, 0, 1000);
+        add_and_save(&index, 10, 1100);
+        add_and_save(&load(&path, 12), 11, 1200);
+        let index = load(&path, 12);
+        assert_eq!((index.count(), index.longest()), (3, 1000));
+    }
+
     // As on a full disk, where each retry would take longer than the last.
     #[test]
     fn after_a_failed_save_the_index_works_and_is_not_saved_again() {

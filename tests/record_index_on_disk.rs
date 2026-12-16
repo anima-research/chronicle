@@ -121,6 +121,28 @@ fn an_index_beside_an_older_copy_of_the_log_is_not_believed() {
     assert_eq!(answers(&open(&older)), expected);
 }
 
+/// A read takes in no more than the longest record, which can be a new one.
+#[test]
+fn a_record_longer_than_all_the_saved_ones_can_be_read() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    fill(&open(&path), 100);
+    let saved = fs::metadata(path.join("records.log")).unwrap().len();
+
+    let long = vec![7; 100_000];
+    let store = open(&path);
+    let id = store.append(RecordInput::raw("message", long.clone())).unwrap().id;
+    // Until the sync, a read takes the record from memory.
+    store.sync().unwrap();
+    assert_eq!(store.get_record(id).unwrap().unwrap().payload, long);
+    drop(store);
+
+    // It is too short for a save at close, so this open finds it in the log.
+    let store = open(&path);
+    assert!((1..=saved).contains(&store.stats().unwrap().log_checked_from));
+    assert_eq!(store.get_record(id).unwrap().unwrap().payload, long);
+}
+
 #[test]
 fn damage_to_an_old_record_is_an_error_where_it_is_read() {
     let dir = TempDir::new().unwrap();
