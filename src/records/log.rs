@@ -563,7 +563,8 @@ impl RecordLog {
             }
         }
         file.seek(SeekFrom::Start(offset))?;
-        let record = Self::read_record(file)?;
+        // An open no longer reads every record, so this one's lengths may be damaged.
+        let record = Self::read_record_bounded(file, self.size().saturating_sub(offset))?;
         Ok((record, file.stream_position()?))
     }
 
@@ -664,21 +665,11 @@ impl RecordLog {
         debug_assert_eq!(bytes.len() - start, Self::encoded_len(record));
     }
 
-    /// Read a record from the file at current position.
-    ///
-    /// Hot path: trusts the framed length fields. Only call this on offsets
-    /// known to be valid record boundaries.
-    fn read_record(file: &mut File) -> Result<Record> {
-        Self::read_record_inner(file, None, true)
-    }
-
-    /// Like [`Self::read_record`] but rejects any framed length field that
-    /// exceeds `remaining` (bytes from the record start to EOF) *before*
-    /// allocating. Used on the recovery paths ([`Self::scan_log`],
-    /// [`Self::has_valid_record_after`]) where the length fields come from
-    /// possibly-torn or garbage bytes: a corrupt `payload_len` of `0xFFFFFFFF`
-    /// would otherwise request a 4 GiB allocation and OOM-kill the process
-    /// mid-recovery (fatal inside a memory-cgroup'd container).
+    /// Read one record at the current file position, rejecting any framed
+    /// length field that exceeds `remaining` bytes. For reads of bytes that
+    /// may be damaged: a corrupt length field would otherwise request a
+    /// 4 GiB allocation and OOM-kill the process (fatal inside a
+    /// memory-cgroup'd container).
     fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
         Self::read_record_inner(file, Some(remaining), true)
     }
@@ -1471,6 +1462,23 @@ mod tests {
             "{:?}",
             results[2]
         );
+    }
+
+    // Without the limit, the read allocates 4 GiB before it fails.
+    #[test]
+    fn a_read_refuses_a_payload_longer_than_the_log() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log.bin");
+        let log = RecordLog::open(&path).unwrap();
+        let input = RecordInput::raw("test", b"record".to_vec());
+        let (_, offset) = log.append(input, BranchId(1), Sequence(1)).unwrap();
+        log.sync().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(offset + payload_offset(4) - 4)).unwrap();
+        file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+
+        assert!(matches!(log.read_at(offset), Err(StoreError::InvalidFormat(_))));
+        assert!(matches!(log.read_many_at(&[offset]), Err(StoreError::InvalidFormat(_))));
     }
 
     /// Byte offset of the payload within a record, given its type-string length.
