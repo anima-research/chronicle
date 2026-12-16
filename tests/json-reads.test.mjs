@@ -55,6 +55,14 @@ test("a long value that isn't JSON throws the store's error", () => {
   }
 });
 
+test('a number past 2^53 reads back as it was written, and can be written again', () => {
+  const value = { id: 2 ** 60 };
+  store.setState('slot', Buffer.from(JSON.stringify(value)));
+  assert.deepEqual(store.getStateJson('slot'), value);
+  store.setStateJson('slot', store.getStateJson('slot'));
+  assert.deepEqual(store.getStateJson('slot'), value);
+});
+
 test('an own __proto__ key reads back from an item', () => {
   store.registerState({ id: 'proto', strategy: 'append_log' });
   store.appendToState('proto', Buffer.from('{"__proto__":7,"general":2}'));
