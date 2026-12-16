@@ -63,7 +63,9 @@ fn a_store_answers_the_same_with_without_or_with_a_damaged_index() {
     let expected = answers(&open(&path));
 
     fs::remove_file(&index).unwrap();
-    assert_eq!(answers(&open(&path)), expected);
+    let store = open(&path);
+    assert_eq!((answers(&store), store.stats().unwrap().log_checked_from), (expected.clone(), 0));
+    drop(store);
     assert!(index.exists(), "a store without the file writes it again");
 
     for damaged in [Vec::new(), b"not an index".to_vec(), saved[..saved.len() / 2].to_vec(), {
@@ -139,10 +141,16 @@ fn damage_to_an_old_record_is_an_error_where_it_is_read() {
     };
 
     let store = open_with_flipped(payload + 50);
-    assert!(matches!(store.get_record(ids[5]), Err(StoreError::ChecksumMismatch { .. })));
+    assert!(matches!(store.get_record(ids[5]), Err(StoreError::ChecksumMismatch { offset: Some(_), .. })));
     assert!(store.get_records(&ids).is_err());
     assert!(store.query_range(None, None, 1000, false, None).is_err());
     assert_eq!(store.get_record(ids[6]).unwrap().unwrap().id, ids[6]);
+    drop(store);
+
+    // 65,536 more in its length, which ends just before the payload.
+    let store = open_with_flipped(payload - 2);
+    let refused = store.get_record(ids[5]);
+    assert!(matches!(&refused, Err(StoreError::InvalidFormat(text)) if text.contains("at offset")), "{refused:?}");
     drop(store);
 
     // The checksum covers the payload only. The record starts 52 bytes

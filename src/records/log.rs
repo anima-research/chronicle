@@ -68,6 +68,12 @@ pub struct RecordLog {
     /// Current file size (for appending).
     file_size: RwLock<u64>,
 
+    /// Length of the longest record so far, which limits a read.
+    longest: RwLock<u64>,
+
+    /// Where the open began to check the log. The saved index covers the rest.
+    pub(crate) checked_from: u64,
+
     /// Number of writes since last sync.
     writes_since_sync: RwLock<u64>,
 
@@ -227,6 +233,8 @@ impl RecordLog {
             None => RecordIndex::new(path)?,
         };
 
+        let checked_from = index.log_end();
+
         // Validate the log and determine the next record ID. Recovers a torn
         // tail record (crash mid-append) by truncating to the last valid
         // record; fails on mid-log corruption.
@@ -263,6 +271,8 @@ impl RecordLog {
             file: RwLock::new(file),
             next_id: RwLock::new(index.max_id() + 1),
             file_size: RwLock::new(valid_len),
+            longest: RwLock::new(index.longest()),
+            checked_from,
             writes_since_sync: RwLock::new(0),
             sync_interval: if sync_interval == 0 { 1 } else { sync_interval },
             sync_bytes: Self::SYNC_BYTES,
@@ -355,6 +365,9 @@ impl RecordLog {
             (offset + (unsynced.bytes.len() - start) as u64, unsynced.bytes.len())
         };
         *self.file_size.write() = new_size;
+        let mut longest = self.longest.write();
+        *longest = (*longest).max(new_size - offset);
+        drop(longest);
 
         // Sync periodically based on sync_interval
         let mut writes = self.writes_since_sync.write();
@@ -564,7 +577,15 @@ impl RecordLog {
         }
         file.seek(SeekFrom::Start(offset))?;
         // An open no longer reads every record, so this one's lengths may be damaged.
-        let record = Self::read_record_bounded(file, self.size().saturating_sub(offset))?;
+        let limit = self.size().saturating_sub(offset).min(*self.longest.read());
+        let record = Self::read_record_bounded(file, limit).map_err(|mut error| {
+            match &mut error {
+                StoreError::ChecksumMismatch { offset: at, .. } => *at = Some(offset),
+                StoreError::InvalidFormat(text) => *text = format!("record at offset {offset} of records.log: {text}"),
+                _ => {}
+            }
+            error
+        })?;
         Ok((record, file.stream_position()?))
     }
 
@@ -812,6 +833,7 @@ impl RecordLog {
             return Err(StoreError::ChecksumMismatch {
                 expected: stored_checksum,
                 got: computed_checksum,
+                offset: None,
             });
         }
 
@@ -1464,21 +1486,23 @@ mod tests {
         );
     }
 
-    // Without the limit, the read allocates 4 GiB before it fails.
+    // Without the limit, the read takes in what follows, up to 4 GiB.
     #[test]
-    fn a_read_refuses_a_payload_longer_than_the_log() {
+    fn a_read_refuses_a_payload_longer_than_the_longest_record() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("log.bin");
         let log = RecordLog::open(&path).unwrap();
-        let input = RecordInput::raw("test", b"record".to_vec());
-        let (_, offset) = log.append(input, BranchId(1), Sequence(1)).unwrap();
+        for i in 1..=3 {
+            log.append(RecordInput::raw("test", vec![7; 1000]), BranchId(1), Sequence(i)).unwrap();
+        }
         log.sync().unwrap();
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.seek(SeekFrom::Start(offset + payload_offset(4) - 4)).unwrap();
-        file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        file.seek(SeekFrom::Start(payload_offset(4) - 4)).unwrap();
+        file.write_all(&1100u32.to_le_bytes()).unwrap();
 
-        assert!(matches!(log.read_at(offset), Err(StoreError::InvalidFormat(_))));
-        assert!(matches!(log.read_many_at(&[offset]), Err(StoreError::InvalidFormat(_))));
+        let error = log.read_at(0).unwrap_err().to_string();
+        assert!(error.contains("record at offset 0 of records.log: record payload length 1100"), "{error}");
+        assert_eq!(log.read_many_at(&[0]).unwrap_err().to_string(), error);
     }
 
     /// Byte offset of the payload within a record, given its type-string length.

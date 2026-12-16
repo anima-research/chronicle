@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 /// Starts each block of `records.idx`, before the length and the CRC-32 of
 /// the [`Block`] in MessagePack. The last byte is the version.
-const BLOCK_MAGIC: &[u8; 4] = b"RIX\x01";
+const BLOCK_MAGIC: &[u8; 4] = b"RIX\x02";
 
 /// The index rows of one stretch of the log.
 #[derive(Default, Serialize, Deserialize)]
@@ -26,7 +26,18 @@ struct Block {
     end: u64,
     /// The last record's, to tell this log from another one.
     timestamp: i64,
+    /// Length of the longest record up to `end`.
+    longest: u64,
     rows: Vec<Row>,
+}
+
+impl Block {
+    /// Whether it has rows, in log order and inside it, as every save writes.
+    fn is_in_order(&self) -> bool {
+        self.rows.first().is_some_and(|row| row.offset == self.start)
+            && self.rows.last().is_some_and(|row| row.offset < self.end)
+            && self.rows.windows(2).all(|rows| rows[0].offset < rows[1].offset && rows[0].id.0 < rows[1].id.0)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,7 +144,9 @@ impl RecordIndex {
     ///
     /// Blocks count up to the first one that is damaged or past the log's
     /// end. A log only grows, so if the last row's record is in its place,
-    /// the rows before it are right too; if not, no row is used.
+    /// the rows before it are right too; if not, no row is used. That holds
+    /// for the tools as well: `trim-records-log.py` cuts only the log's end,
+    /// and `compact-set-states.py` moves every record after its first change.
     pub(crate) fn load(
         path: PathBuf,
         log_len: u64,
@@ -181,7 +194,7 @@ impl RecordIndex {
         *index.unsaved.get_mut() = Unsaved {
             path: Some(path),
             file_len,
-            block: Block { start: last.end, end: last.end, ..Block::default() },
+            block: Block { start: last.end, end: last.end, longest: last.longest, ..Block::default() },
         };
         Ok(index)
     }
@@ -202,7 +215,8 @@ impl RecordIndex {
         if body.len() as u64 != len || crc32fast::hash(&body).to_le_bytes() != checksum {
             return None;
         }
-        Some((rmp_serde::from_slice(&body).ok()?, header.len() as u64 + len))
+        let block: Block = rmp_serde::from_slice(&body).ok()?;
+        block.is_in_order().then_some((block, header.len() as u64 + len))
     }
 
     /// Append the rows that `records.idx` lacks, once they fill a block or
@@ -220,7 +234,7 @@ impl RecordIndex {
         match Self::write_block(path, *file_len, block) {
             Ok(len) => {
                 *file_len += len;
-                *block = Block { start: block.end, end: block.end, ..Block::default() };
+                *block = Block { start: block.end, end: block.end, longest: block.longest, ..Block::default() };
             }
             Err(error) => {
                 tracing::warn!(
@@ -236,8 +250,9 @@ impl RecordIndex {
 
     fn write_block(path: &Path, at: u64, block: &Block) -> Result<u64> {
         let body = rmp_serde::to_vec(block).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let len = u32::try_from(body.len()).map_err(|e| StoreError::Serialization(e.to_string()))?;
         let mut bytes = BLOCK_MAGIC.to_vec();
-        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
         bytes.extend_from_slice(&body);
         let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
@@ -261,6 +276,7 @@ impl RecordIndex {
         );
         let mut unsaved = self.unsaved.lock();
         unsaved.block.end = end;
+        unsaved.block.longest = unsaved.block.longest.max(end - offset);
         if unsaved.path.is_none() {
             return;
         }
@@ -279,6 +295,11 @@ impl RecordIndex {
     /// Where the indexed part of the log ends.
     pub(crate) fn log_end(&self) -> u64 {
         self.unsaved.lock().block.end
+    }
+
+    /// Length of the longest record.
+    pub(crate) fn longest(&self) -> u64 {
+        self.unsaved.lock().block.longest
     }
 
     /// Highest record ID, 0 for an empty log.
@@ -534,6 +555,27 @@ mod tests {
         assert_eq!((index.count(), index.log_end(), index.max_id()), (30, 3000, 30));
         assert_eq!(index.get_caused_by(RecordId(7)), [RecordId(8)]);
         assert_eq!(index.offsets_of_type_after("message", Some(2700)), [2800, 2900]);
+    }
+
+    #[test]
+    fn a_block_whose_rows_are_out_of_place_is_not_used() {
+        let changes: [fn(&mut Vec<Row>); 5] = [
+            |rows| rows.clear(),
+            |rows| rows[0].offset = 1,
+            |rows| rows[1].offset = 0,
+            |rows| rows[2].offset = u64::MAX,
+            |rows| rows[1].id = RecordId(9),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("records.idx");
+            let index = load(&path, 30);
+            (0..3).for_each(|n| index.add_record(&record(n), n * 100, (n + 1) * 100));
+            let mut unsaved = index.unsaved.lock();
+            change(&mut unsaved.block.rows);
+            RecordIndex::write_block(&path, 0, &unsaved.block).unwrap();
+            assert_eq!(load(&path, 30).log_end(), 0, "change {n}");
+        }
     }
 
     // As on a full disk, where each retry would take longer than the last.

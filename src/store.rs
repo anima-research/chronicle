@@ -3370,6 +3370,7 @@ impl Store {
             total_size_bytes: self.log.size() + self.blobs.total_size()?,
             blob_size_bytes: self.blobs.total_size()?,
             index_size_bytes: 0, // Would need to track this
+            log_checked_from: self.log.checked_from,
         })
     }
 
@@ -4581,6 +4582,7 @@ mod tests {
         let read = RECORD_DECODES.with(|decodes| decodes.get());
         assert!(read < 2_000, "the open read {read} of 10,000 records");
         assert_eq!(reopened.index.count(), 10_000);
+        assert!(reopened.stats().unwrap().log_checked_from > 0);
         assert_eq!(reopened.append(RecordInput::raw("event", vec![7])).unwrap().id, RecordId(10_001));
     }
 

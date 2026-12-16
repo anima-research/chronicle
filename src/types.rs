@@ -545,6 +545,9 @@ pub struct StoreStats {
     pub total_size_bytes: u64,
     pub blob_size_bytes: u64,
     pub index_size_bytes: u64,
+    /// Where in `records.log` the open began to check it, 0 if it checked it
+    /// all. `records.idx` covers what comes before.
+    pub log_checked_from: u64,
 }
 
 #[cfg(test)]
