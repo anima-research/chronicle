@@ -2448,13 +2448,15 @@ impl JsStore {
     /// `/timestamp` or `/metadata/external/channelId`). `kind` is `"number"`
     /// or `"string"`.
     ///
-    /// Registering reads nothing, and registering again changes nothing. The
-    /// field's first search reads the list, and a later one reads only the
-    /// parts of it that writes changed since.
+    /// Registering reads nothing, and doesn't throw for what the state holds.
+    /// Registering a field again as the same kind changes nothing, and as
+    /// another kind replaces it. The field's first search reads the list. While
+    /// the list stays in the state cache, a later one reads only the parts of
+    /// it that writes changed since.
     ///
     /// Registrations are per branch (the current branch; on a view, the
     /// pinned branch), and a new branch starts with none. Branches share the
-    /// memory of the parts of the list they share.
+    /// memory of the parts of the list they share in the state cache.
     ///
     /// Unlike `registerState`, this doesn't checkpoint before returning, so a
     /// crash before the next `sync()` loses the registration. Queries then
@@ -2491,10 +2493,10 @@ impl JsStore {
     /// `getStateItemJson`/`getStateSlice`.
     ///
     /// Returns `null` if this branch hasn't registered the field as a
-    /// `"number"`, or if the state's value isn't a list of JSON items — distinct
-    /// from `[]`, which says that nothing matched. Treat `null` as "call
-    /// `registerStateFieldIndex` again", not as "empty range". Throws if the
-    /// log can't be read.
+    /// `"number"`, which `registerStateFieldIndex` mends, or if the state's
+    /// value isn't a list of JSON items, which it doesn't. That is distinct
+    /// from `[]`, which says that nothing matched. Throws if a bound is NaN or
+    /// the log can't be read.
     #[napi]
     pub fn query_state_index_range(
         &self,

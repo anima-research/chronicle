@@ -74,7 +74,7 @@ A state is a named value whose every change is a record in the log. That's what 
 
 A registration is kept in the store, so on a store opened again, `registerState` throws "State already exists", whose `code` is `StateExists`, for a state registered before; `listStates()` lists them.
 
-`registerStateFieldIndex` names one field of a list's items for range and equality queries (`queryStateIndexRange`, `queryStateIndexEq`). The first query of a field reads the list, and a later one reads only the parts that changed since. A registration is saved with the store and belongs to the branch it was made on. On a branch without one, the queries return `null`.
+`registerStateFieldIndex` names one field of a list's items for range and equality queries (`queryStateIndexRange`, `queryStateIndexEq`). The first query of a field reads the list. While the list stays in the state cache, a later one reads only the parts that changed since. A registration is saved with the store and belongs to the branch it was made on. On a branch without one, the queries return `null`.
 
 ### Branches
 
