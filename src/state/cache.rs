@@ -213,6 +213,15 @@ pub(super) enum Item {
     Held(Arc<[u8]>),
 }
 
+impl Item {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Item::Logged { len, .. } => *len as usize,
+            Item::Held(bytes) => bytes.len(),
+        }
+    }
+}
+
 /// The JSON value `item` in serde_json's own spelling, or `None` if it isn't
 /// one.
 pub(super) fn reserialized(item: &[u8]) -> Option<Vec<u8>> {
@@ -282,6 +291,10 @@ pub struct StateItems {
     log: Option<Arc<RecordLog>>,
     /// See [`StateBytes::canonical`].
     pub(super) canonical: bool,
+    /// Whether `to_json` of all items gives the value's own bytes: always for
+    /// a canonical value, and for another one written without spaces between
+    /// its items.
+    pub(super) joins_exactly: bool,
     /// The canonical form of a value that is not known to be canonical,
     /// computed on first need (see `into_canonical`) and then shared by
     /// everyone holding this value. Always empty on a canonical value.
@@ -296,7 +309,7 @@ impl std::fmt::Debug for StateItems {
 
 impl StateItems {
     pub(super) fn from_items<'a>(items: impl Iterator<Item = &'a [u8]>, canonical: bool) -> Self {
-        let mut out = StateItems { canonical, ..Self::default() };
+        let mut out = StateItems { canonical, joins_exactly: canonical, ..Self::default() };
         for item in items {
             out.push(Item::Held(Arc::from(item)));
         }
@@ -349,11 +362,7 @@ impl StateItems {
     /// Append items `start..end`, clamped to the length, to `text` with commas
     /// between them. Returns where each one is in it.
     fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
-        let len_of = |item: &Item| match item {
-            Item::Held(bytes) => bytes.len(),
-            Item::Logged { len, .. } => *len as usize,
-        };
-        text.reserve(self.entries(start, end).map(|item| len_of(item) + 1).sum());
+        text.reserve(self.entries(start, end).map(|item| item.len() + 1).sum());
         let mut spans = Vec::with_capacity(end.min(self.len).saturating_sub(start));
         // The part of the log read last, and where it starts there.
         let mut read: Vec<u8> = Vec::new();
@@ -407,10 +416,6 @@ impl StateItems {
             .collect()
     }
 
-    pub(super) fn is_canonical(&self) -> bool {
-        self.canonical
-    }
-
     /// This value with every item in canonical form — the form a
     /// re-materialization after the next write would give each item — as the
     /// base to derive that next value from. `None` if an item is not valid
@@ -461,6 +466,7 @@ impl StateItems {
             len: self.len,
             log: self.log.clone(),
             canonical: true,
+            joins_exactly: true,
             canonical_form: OnceLock::new(),
         })
     }
@@ -769,12 +775,12 @@ mod tests {
             many.push(if i < CHUNK * 2 { raw[(i % 2) * 2] } else { raw[i % 4] });
         }
         let value = Arc::new(StateItems::from_items(many.iter().copied(), false));
-        assert!(!value.is_canonical());
+        assert!(!value.canonical);
 
         let first = Arc::clone(&value).into_canonical().unwrap();
         let second = Arc::clone(&value).into_canonical().unwrap();
         assert!(Arc::ptr_eq(&first, &second), "one canonical base for everyone deriving from this value");
-        assert!(first.is_canonical());
+        assert!(first.canonical);
         assert_eq!(first.len(), value.len());
 
         // Wholly canonical chunks are the same chunks; canonical items in a

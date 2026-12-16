@@ -49,7 +49,8 @@ enum Operation<'a> {
 
 /// What an operation does to the list, with its items as they are kept.
 enum Change {
-    Whole(Vec<Item>),
+    /// With whether joining the items gives the text they were read from.
+    Whole(Vec<Item>, bool),
     Add(Vec<Item>),
     Remove(usize, usize),
     Replace(usize, Item),
@@ -105,7 +106,12 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
         };
         Ok(step(match update.operation {
             Operation::Set(text) | Operation::Snapshot(text) | Operation::Delta { new_value: text } => {
-                if text.is_empty() { Some(Vec::new()) } else { list(text) }.map(Change::Whole)
+                let items = if text.is_empty() { Some(Vec::new()) } else { list(text) };
+                items.map(|items| {
+                    // Between items a list has only commas and spaces.
+                    let joined = 1 + items.iter().map(|item| item.len() + 1).sum::<usize>();
+                    Change::Whole(items, joined == text.len())
+                })
             }
             Operation::DeltaSnapshot(text) => list(text).map(Change::Add),
             Operation::Append(text) => item(text).map(|item| Change::Add(vec![item])),
@@ -127,9 +133,10 @@ pub(super) fn read(log: &Arc<RecordLog>, head_offset: u64) -> Result<Option<Stat
 
     let mut items = StateItems::in_log(log);
     for change in changes.into_iter().rev() {
-        items.canonical = !matches!(change, Change::Whole(_));
+        items.canonical = !matches!(change, Change::Whole(..));
+        items.joins_exactly = !matches!(change, Change::Whole(_, false));
         match change {
-            Change::Whole(whole) => {
+            Change::Whole(whole, _) => {
                 items.remove_range(0, usize::MAX);
                 whole.into_iter().for_each(|item| items.push(item));
             }

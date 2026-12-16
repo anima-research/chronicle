@@ -54,8 +54,13 @@ fn reading_a_large_list_keeps_no_copy_of_it() {
     assert!(item.starts_with(b"{\"t\":17,"));
     assert!(store.get_state_slice("messages", 100, 50).unwrap().unwrap().len() > 50 * BODY);
     assert!(store.get_state("messages").unwrap().unwrap().len() > ITEMS * BODY);
-    store.register_state_field_index("messages", "/t", FieldIndexKind::Number).unwrap();
     assert_eq!(store.state_reconstruction_count(), 1, "the list was read from the log again");
+    // With a snapshot of the whole list as its newest record.
+    store.compact_state("messages").unwrap();
+    store.sync().unwrap();
+    store.clear_state_caches();
+    assert!(store.get_state("messages").unwrap().unwrap().len() > ITEMS * BODY);
+    store.register_state_field_index("messages", "/t", FieldIndexKind::Number).unwrap();
     let kept = LIVE.load(Relaxed).saturating_sub(before);
     assert!(kept < ITEMS * BODY / 20, "{kept} bytes kept for a list of {}", ITEMS * BODY);
 }

@@ -1016,23 +1016,20 @@ impl StateManager {
             return Ok(Some(cached));
         }
 
-        // A list is read by item, unless a snapshot at the head holds it whole.
-        // Joining canonical items yields exactly the bytes a reconstruction
-        // would serialize. Not cached: a full copy per branch is what this
-        // avoids.
+        // A list is read by item, and joined again for each read: its bytes
+        // aren't cached, as a full copy per branch is what this avoids.
         let log = self
             .log
             .as_ref()
             .ok_or_else(|| StoreError::NotInitialized)?;
         let mut items = self.items_cache.read().peek(&cache_key, head.head_offset);
-        let is_list = matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. }));
-        if items.is_none() && is_list && head.last_full_snapshot_offset != Some(head.head_offset) {
+        if items.is_none() && matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. })) {
             items = self.read_logged_items(log, &cache_key, head.head_offset)?;
         }
-        if let Some(items) = items.filter(|items| items.is_canonical()) {
+        if let Some(items) = items.filter(|items| items.joins_exactly) {
             return Ok(Some(Arc::new(StateBytes {
                 data: items.to_json(0, items.len())?,
-                canonical: true,
+                canonical: items.canonical,
             })));
         }
 
