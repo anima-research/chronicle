@@ -48,7 +48,9 @@ fn items_are_the_ones_the_whole_value_holds() {
         };
         let dir = TempDir::new().unwrap();
         let mut store = list_store(&dir);
-        store.update_state("s", StateOperation::Append(b"0".to_vec())).unwrap();
+        // More items than one chunk of the list holds.
+        let items = (0..1100).map(|i| spelled[i % spelled.len()].as_bytes().to_vec());
+        store.update_state("s", StateOperation::AppendMany(items.collect())).unwrap();
         for step in 0..120 {
             let item = |k: usize| spelled[k % spelled.len()].as_bytes().to_vec();
             let len = store.get_state_len("s").unwrap().unwrap();
