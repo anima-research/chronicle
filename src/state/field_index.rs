@@ -4,8 +4,9 @@
 //! A branch registers the fields it may search, and that is all a store
 //! saves or a write maintains. The first search of a field reads the state's
 //! items and keeps the field's values, chunk by chunk (see `StateItems`),
-//! with the chunk they came from. A later search reads only the chunks that
-//! writes changed since, and branches that share a chunk share its values.
+//! with the chunk they came from. While the list stays in the state cache, a
+//! later search reads only the chunks that writes changed since, and branches
+//! that share a chunk share its values.
 
 use super::cache::CHUNK;
 use crate::atomic_file::Checkpoint;
@@ -186,8 +187,8 @@ impl FieldIndexes {
         self.by_branch.entry(branch).or_default().insert((state_id, pointer), Arc::new(index));
     }
 
-    pub(super) fn remove_branch(&mut self, branch: BranchId) -> bool {
-        self.by_branch.remove(&branch).is_some()
+    pub(super) fn remove_branch(&mut self, branch: BranchId) {
+        self.by_branch.remove(&branch);
     }
 
     /// Save which fields are registered, unless the file already holds them
@@ -215,7 +216,8 @@ impl FieldIndexes {
     pub(super) fn load(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         let rest = bytes.strip_prefix(FIELD_INDEX_MAGIC)?.strip_prefix(&[FIELD_INDEX_VERSION])?;
-        let (_len, encoded) = rest.split_first_chunk::<8>()?;
+        let (len, encoded) = rest.split_first_chunk::<8>()?;
+        let encoded = encoded.get(..usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
         let (indexes,) = rmp_serde::from_slice::<(Self,)>(encoded).ok()?;
         Some(indexes)
     }
@@ -367,7 +369,9 @@ mod tests {
         std::fs::write(&path, &file).unwrap();
 
         let cut = dir.path().join("damaged");
-        let damaged = (0..file.len()).map(|len| &file[..len]);
+        let mut too_long = file.clone();
+        too_long[5..13].copy_from_slice(&(body.len() as u64 + 1).to_le_bytes());
+        let damaged = (0..file.len()).map(|len| &file[..len]).chain([&too_long[..]]);
         for bytes in damaged.chain([&b"SFI\0\x01\0\0\0\0\0\0\0\0"[..], b"SFI\0\x02\xff\xff\xff\xff\xff\xff\xff\xff"]) {
             std::fs::write(&cut, bytes).unwrap();
             assert!(FieldIndexes::load(&cut).is_none(), "{} bytes", bytes.len());

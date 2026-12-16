@@ -1842,7 +1842,8 @@ impl StateManager {
     /// `[gte, lte]` (either bound optional), in ascending value order and then
     /// ordinal order, or the exact opposite if `reverse`. `None` if
     /// `branch_id` hasn't registered the field as a `Number`, or the state's
-    /// value isn't a list. Another branch's registration doesn't count.
+    /// value isn't a list. Another branch's registration doesn't count. A NaN
+    /// bound is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn query_field_index_range(
         &self,
@@ -1855,6 +1856,11 @@ impl StateManager {
         offset: Option<usize>,
         reverse: bool,
     ) -> Result<Option<Vec<u32>>> {
+        if [gte, lte].into_iter().flatten().any(f64::is_nan) {
+            return Err(StoreError::InvalidOperation(format!(
+                "a bound of a range of '{field_path}' in state '{state_id}' is NaN"
+            )));
+        }
         let values = self.field_values(branch_id, state_id, field_path, FieldIndexKind::Number)?;
         Ok(values.map(|values| field_index::page(field_index::in_range(&values, gte, lte, reverse), offset, limit)))
     }

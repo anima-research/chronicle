@@ -2,7 +2,9 @@
 //! `state-indexes.bin` doesn't grow with the list, an append doesn't write it
 //! again, and registering a field reads no list.
 
-use chronicle::{FieldIndexKind, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig};
+use chronicle::{
+    FieldIndexKind, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig, StoreError,
+};
 use same_file::Handle;
 use std::fs;
 use tempfile::TempDir;
@@ -55,4 +57,15 @@ fn an_append_does_not_write_the_registered_fields_again() {
     }
     assert_eq!(store.checkpoint_encode_count(), encodes + 3, "a sync encoded more than state.bin");
     assert_eq!(Handle::from_path(&file).unwrap(), saved);
+}
+
+/// A bad date parsed to NaN neither finds everything nor nothing.
+#[test]
+fn a_range_with_a_nan_bound_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = indexed_store(&dir);
+    for (gte, lte) in [(Some(f64::NAN), None), (None, Some(-f64::NAN)), (Some(1.0), Some(f64::NAN))] {
+        let found = store.query_state_index_range("messages", "/timestamp", gte, lte, None, None, false);
+        assert!(matches!(found, Err(StoreError::InvalidOperation(_))), "{gte:?} to {lte:?}: {found:?}");
+    }
 }
