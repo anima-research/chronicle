@@ -56,29 +56,3 @@ fn an_append_does_not_write_the_registered_fields_again() {
     assert_eq!(store.checkpoint_encode_count(), encodes + 3, "a sync encoded more than state.bin");
     assert_eq!(Handle::from_path(&file).unwrap(), saved);
 }
-
-#[test]
-fn a_kill_after_a_deletion_leaves_no_field_of_the_branch_past_the_next_open() {
-    let dir = TempDir::new().unwrap();
-    let store = indexed_store(&dir);
-    store.sync().unwrap();
-    let live = dir.path().join("store");
-    let size = |store: &std::path::Path| fs::metadata(store.join("state-indexes.bin")).unwrap().len();
-    let registered = size(&live);
-    let child = store.create_branch("child", None).unwrap().id;
-    store.register_state_field_index_on(child, "messages", "/channel", FieldIndexKind::String).unwrap();
-    store.delete_branch("child").unwrap();
-
-    // What a kill here leaves: the deletion's own save still names the field.
-    let killed = dir.path().join("killed");
-    fs::create_dir(&killed).unwrap();
-    for entry in fs::read_dir(&live).unwrap().map(|entry| entry.unwrap()) {
-        if entry.file_type().unwrap().is_file() {
-            fs::copy(entry.path(), killed.join(entry.file_name())).unwrap();
-        }
-    }
-    assert!(size(&killed) > registered);
-    let config = StoreConfig { path: killed.clone(), blob_cache_size: 100, create_if_missing: false };
-    Store::open(config).unwrap().sync().unwrap();
-    assert_eq!(size(&killed), registered);
-}

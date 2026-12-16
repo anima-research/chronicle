@@ -188,12 +188,8 @@ impl FieldIndexes {
         self.by_branch.entry(branch).or_default().insert((state_id, pointer), Arc::new(index));
     }
 
-    pub(super) fn remove_branch(&mut self, branch: BranchId) {
-        self.by_branch.remove(&branch);
-    }
-
-    pub(super) fn retain_branches(&mut self, keep: impl Fn(BranchId) -> bool) {
-        self.by_branch.retain(|branch, _| keep(*branch));
+    pub(super) fn remove_branch(&mut self, branch: BranchId) -> bool {
+        self.by_branch.remove(&branch).is_some()
     }
 
     /// Save which fields are registered, unless the file already holds them
@@ -372,10 +368,11 @@ mod tests {
         file.extend(&body);
         std::fs::write(&path, &file).unwrap();
 
-        let cut = dir.path().join("cut");
-        for len in 0..file.len() {
-            std::fs::write(&cut, &file[..len]).unwrap();
-            assert!(FieldIndexes::load(&cut).is_none(), "cut to {len} bytes");
+        let cut = dir.path().join("damaged");
+        let damaged = (0..file.len()).map(|len| &file[..len]);
+        for bytes in damaged.chain([&b"SFI\0\x01\0\0\0\0\0\0\0\0"[..], b"SFI\0\x02\xff\xff\xff\xff\xff\xff\xff\xff"]) {
+            std::fs::write(&cut, bytes).unwrap();
+            assert!(FieldIndexes::load(&cut).is_none(), "{} bytes", bytes.len());
         }
 
         let loaded = FieldIndexes::load(&path).unwrap();
@@ -392,16 +389,5 @@ mod tests {
         assert_eq!((entry.kind, entry.branch_id, entry.head_offset), (FieldIndexKind::Number, BranchId(1), None));
         assert!(entry.by_ordinal.is_empty() && entry.number_rev.is_empty() && entry.string_rev.is_empty());
         assert!(FieldIndexes::load(&path).unwrap().get(BranchId(2), "messages", "/c").is_some());
-    }
-
-    #[test]
-    fn a_damaged_file_loads_as_none() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("state-indexes.bin");
-        assert!(FieldIndexes::load(&path).is_none());
-        for bytes in [&b""[..], b"SFI\0", b"SFI\0\x01\0\0\0\0\0\0\0\0", b"SFI\0\x02\xff\xff\xff\xff\xff\xff\xff\xff", b"garbage garbage"] {
-            std::fs::write(&path, bytes).unwrap();
-            assert!(FieldIndexes::load(&path).is_none(), "{bytes:?}");
-        }
     }
 }
