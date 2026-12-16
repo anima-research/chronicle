@@ -19,6 +19,10 @@ thread_local! {
     /// How many records this thread has begun to decode, so unit tests can
     /// count the reads a pass over the log makes.
     pub(crate) static RECORD_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// What this thread runs before each `read_range`.
+    pub(crate) static BEFORE_READ_RANGE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// What an open-time scan of the log found and (if a torn tail was recovered)
@@ -559,22 +563,30 @@ impl RecordLog {
         offset + (LOG_MAGIC.len() + 2 + 4 * 8 + 2 + record.record_type.len() + 1 + 4) as u64
     }
 
-    /// Fill `bytes` from inside the record that holds `offset`. No checksum
-    /// covers a part of a record, so the caller checks what it reads.
+    /// Fill `bytes` from the log at `offset`. No checksum covers a part of a
+    /// record, so the caller checks what it reads.
     pub(crate) fn read_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        #[cfg(test)]
+        BEFORE_READ_RANGE.with(|run| run.borrow().iter().for_each(|run| run()));
+
         let mut file = self.file.write();
+        // As in `read_one`, what isn't synced comes from memory.
         let unsynced = self.unsynced.lock();
-        if let Some(start) = offset.checked_sub(unsynced.synced_len) {
-            let kept = usize::try_from(start)
+        let synced = unsynced.synced_len.saturating_sub(offset).min(bytes.len() as u64) as usize;
+        let (from_file, from_memory) = bytes.split_at_mut(synced);
+        if !from_memory.is_empty() {
+            let kept = usize::try_from(offset.saturating_sub(unsynced.synced_len))
                 .ok()
-                .and_then(|start| unsynced.bytes.get(start..)?.get(..bytes.len()))
+                .and_then(|start| unsynced.bytes.get(start..)?.get(..from_memory.len()))
                 .ok_or_else(|| std::io::Error::from(ErrorKind::UnexpectedEof))?;
-            bytes.copy_from_slice(kept);
-            return Ok(());
+            from_memory.copy_from_slice(kept);
         }
         drop(unsynced);
-        file.seek(SeekFrom::Start(offset))?;
-        Ok(file.read_exact(bytes)?)
+        if !from_file.is_empty() {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(from_file)?;
+        }
+        Ok(())
     }
 
     fn read_one(&self, file: &mut File, offset: u64) -> Result<(Record, u64)> {

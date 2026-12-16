@@ -1026,13 +1026,12 @@ impl StateManager {
         // items yields exactly the bytes a reconstruction would serialize,
         // without decoding the chain. Not cached: a full copy per branch is
         // what this avoids.
-        if let Some(items) = self.items_cache.read().peek(&cache_key, head.head_offset) {
-            if items.is_canonical() {
-                return Ok(Some(Arc::new(StateBytes {
-                    data: items.to_json(0, items.len())?,
-                    canonical: true,
-                })));
-            }
+        let items = self.items_cache.read().peek(&cache_key, head.head_offset);
+        if let Some(items) = items.filter(|items| items.is_canonical()) {
+            return Ok(Some(Arc::new(StateBytes {
+                data: items.to_json(0, items.len())?,
+                canonical: true,
+            })));
         }
 
         // Cache miss - reconstruct from disk
@@ -1041,7 +1040,24 @@ impl StateManager {
             .as_ref()
             .ok_or_else(|| StoreError::NotInitialized)?;
 
-        let (data, canonical) = self.reconstruct_from_disk(log, head.head_offset)?;
+        // A list that changed since it was written whole is read by item, and
+        // the items are kept: a value too large for the byte cache isn't
+        // decoded again for the next read.
+        let written_whole = head.last_full_snapshot_offset == Some(head.head_offset);
+        let is_list = matches!(self.get_strategy(state_id), Some(StateStrategy::AppendLog { .. }));
+        let items = if is_list && !written_whole {
+            super::logged_items::read(log, head.head_offset)?.filter(|items| items.is_canonical())
+        } else {
+            None
+        };
+        let (data, canonical) = if let Some(items) = items {
+            self.reconstructions.fetch_add(1, Ordering::Relaxed);
+            let items = Arc::new(items);
+            self.items_cache.write().put(cache_key.clone(), head.head_offset, Arc::clone(&items));
+            (items.to_json(0, items.len())?, true)
+        } else {
+            self.reconstruct_from_disk(log, head.head_offset)?
+        };
         let value = Arc::new(StateBytes { data, canonical });
 
         // Cache the result
@@ -1159,6 +1175,12 @@ impl StateManager {
         }
     }
 
+    /// The cached items at a head. The cache is unlocked when this returns:
+    /// every state write takes that lock, and reading the items reads the log.
+    fn cached_items(&self, cache_key: &str, head_offset: u64) -> Option<Arc<StateItems>> {
+        self.items_cache.write().get(cache_key, head_offset)
+    }
+
     /// The body of `get_state_items`, which keeps apart a state with no
     /// value and one whose value isn't an array.
     fn lookup_state_items(&self, branch_id: BranchId, state_id: &str) -> Result<ItemsLookup> {
@@ -1172,7 +1194,7 @@ impl StateManager {
         let cache_key = format!("{}:{}", branch_id.0, state_id);
 
         // Check items cache
-        if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
+        if let Some(cached) = self.cached_items(&cache_key, head.head_offset) {
             return Ok(ItemsLookup::Items(cached));
         }
 
@@ -1317,7 +1339,7 @@ impl StateManager {
 
         // Warm cache wins: O(1) and avoids even the head-record read.
         let cache_key = format!("{}:{}", branch_id.0, state_id);
-        if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
+        if let Some(cached) = self.cached_items(&cache_key, head.head_offset) {
             return cached.get(index);
         }
         #[cfg(test)]
@@ -1378,7 +1400,7 @@ impl StateManager {
         let pick = |items: &StateItems| ordinals.iter().map(|&i| items.get(i)).collect();
 
         let cache_key = format!("{}:{}", branch_id.0, state_id);
-        if let Some(cached) = self.items_cache.write().get(&cache_key, head.head_offset) {
+        if let Some(cached) = self.cached_items(&cache_key, head.head_offset) {
             return pick(&cached);
         }
         #[cfg(test)]
@@ -3045,29 +3067,59 @@ mod tests {
         }
     }
 
+    /// Write to `items` with the encoding the store uses. `append_state_update`
+    /// writes the older JSON form, whose items are always held in memory.
+    fn write_encoded(log: &RecordLog, manager: &StateManager, prev: Option<u64>, operation: StateOperation) -> u64 {
+        let update = StateUpdateRecord {
+            record_id: crate::types::RecordId(0),
+            global_sequence: Sequence(1),
+            state_id: "items".into(),
+            prev_update_offset: prev,
+            operation,
+            timestamp: Timestamp::now(),
+        };
+        let (payload, encoding) = update.encode().unwrap();
+        let input = RecordInput { encoding, ..RecordInput::raw("state_update", payload) };
+        let (_, offset) = log.append(input, TEST_BRANCH, Sequence(1)).unwrap();
+        manager.record_update(TEST_BRANCH, "items", offset, &update.operation).unwrap();
+        offset
+    }
+
+    /// Every state write takes the item cache's lock, so a read that held it
+    /// while it read the log would make them all wait.
+    #[test]
+    fn the_item_cache_is_unlocked_while_the_log_is_read() {
+        use crate::records::log::BEFORE_READ_RANGE;
+        let (_dir, log, manager) = setup_test();
+        let first = write_encoded(&log, &manager, None, StateOperation::Append(b"1".to_vec()));
+        write_encoded(&log, &manager, Some(first), StateOperation::Append(b"2".to_vec()));
+        let manager = Arc::new(manager);
+        let reads = Arc::new(AtomicU64::new(0));
+        let (seen, counted) = (Arc::clone(&manager), Arc::clone(&reads));
+        BEFORE_READ_RANGE.set(Some(Box::new(move || {
+            assert!(seen.items_cache.try_write().is_some(), "the item cache is locked");
+            counted.fetch_add(1, Ordering::Relaxed);
+        })));
+        let read = |get: &dyn Fn()| {
+            manager.cache.write().clear();
+            let before = reads.load(Ordering::Relaxed);
+            get();
+            assert_ne!(reads.load(Ordering::Relaxed), before, "nothing was read");
+        };
+        manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap();
+        read(&|| assert_eq!(manager.get_state(TEST_BRANCH, "items").unwrap().unwrap(), b"[1,2]"));
+        read(&|| assert_eq!(manager.get_state_item(TEST_BRANCH, "items", 0).unwrap().unwrap(), b"1"));
+        read(&|| assert_eq!(manager.get_state_items_by_ordinal(TEST_BRANCH, "items", &[1]).unwrap(), [Some(b"2".to_vec())]));
+        BEFORE_READ_RANGE.set(None);
+    }
+
     /// Only an item that was written since the list was read, or that the log
     /// spells in another way than the value does, is in memory.
     #[test]
     fn a_list_read_from_the_log_holds_only_what_the_log_does_not() {
         let (_dir, log, manager) = setup_test();
         let mut prev = None;
-        let mut write = |operation: StateOperation| {
-            // As the store encodes it; `append_state_update` writes the older
-            // JSON form, whose items are always held.
-            let update = StateUpdateRecord {
-                record_id: crate::types::RecordId(0),
-                global_sequence: Sequence(1),
-                state_id: "items".into(),
-                prev_update_offset: prev,
-                operation,
-                timestamp: Timestamp::now(),
-            };
-            let (payload, encoding) = update.encode().unwrap();
-            let input = RecordInput { encoding, ..RecordInput::raw("state_update", payload) };
-            let (_, offset) = log.append(input, TEST_BRANCH, Sequence(1)).unwrap();
-            manager.record_update(TEST_BRANCH, "items", offset, &update.operation).unwrap();
-            prev = Some(offset);
-        };
+        let mut write = |operation| prev = Some(write_encoded(&log, &manager, prev, operation));
         let held = || manager.get_state_items(TEST_BRANCH, "items").unwrap().unwrap().held_bytes();
         write(StateOperation::Snapshot(br#"[ {"a":1}, "b" ,3]"#.to_vec()));
         assert_eq!(held(), 0);

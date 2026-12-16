@@ -224,9 +224,13 @@ pub(super) struct StateBytes {
 /// the chunk list short (one pointer per 1024 items).
 pub(super) const CHUNK: usize = 1024;
 
-/// The most bytes one read of the log takes for items beside each other
-/// there. Writers wait for a read.
-const MAX_READ: usize = 4 << 20;
+/// The most bytes one read of the log takes for several items. Writers wait
+/// for a read.
+const MAX_READ: u64 = 4 << 20;
+
+/// The most bytes between two items that one read takes both across. Items
+/// appended one at a time have the rest of their records between them.
+const MAX_GAP: u64 = 16 << 10;
 
 /// One item of a [`StateItems`].
 #[derive(Clone, Debug)]
@@ -373,52 +377,48 @@ impl StateItems {
     /// Append items `start..end`, clamped to the length, to `text` with commas
     /// between them. Returns where each one is in it.
     fn read_into(&self, start: usize, end: usize, text: &mut Vec<u8>) -> Result<Vec<Range<usize>>> {
-        let mut spans: Vec<Range<usize>> = Vec::new();
-        for item in self.entries(start, end) {
-            if !spans.is_empty() {
+        let len_of = |item: &Item| match item {
+            Item::Held(bytes) => bytes.len(),
+            Item::Logged { len, .. } => *len as usize,
+        };
+        text.reserve(self.entries(start, end).map(|item| len_of(item) + 1).sum());
+        let mut spans = Vec::with_capacity(end.min(self.len).saturating_sub(start));
+        // The part of the log read last, and where it starts there.
+        let (mut read, mut read_at) = (Vec::new(), 0);
+        for (i, item) in self.entries(start, end).enumerate() {
+            if i > 0 {
                 text.push(b',');
             }
             let from = text.len();
             match item {
                 Item::Held(bytes) => text.extend_from_slice(bytes),
-                Item::Logged { len, .. } => text.resize(from + *len as usize, 0),
-            }
-            spans.push(from..text.len());
-        }
-
-        let mut logged = self
-            .entries(start, end)
-            .zip(&spans)
-            .filter_map(|(item, span)| match item {
-                Item::Logged { offset, .. } => Some((*offset, span)),
-                Item::Held(_) => None,
-            })
-            .peekable();
-        while let Some((offset, first)) = logged.next() {
-            // The items of a list in the log are a byte apart, as in `text`,
-            // so one read takes as many of them as follow each other.
-            let mut to = first.end;
-            while let Some((_, span)) = logged.next_if(|(next, span)| {
-                span.start == to + 1
-                    && next.checked_sub(offset) == Some((span.start - first.start) as u64)
-                    && span.end - first.start <= MAX_READ
-            }) {
-                to = span.end;
-            }
-            let log = self.log.as_ref().ok_or(StoreError::NotInitialized)?;
-            log.read_range(offset, &mut text[first.start..to])?;
-        }
-
-        for span in spans.iter().skip(1) {
-            text[span.start - 1] = b',';
-        }
-        for (item, span) in self.entries(start, end).zip(&spans) {
-            if let Item::Logged { crc, .. } = item {
-                let got = crc32fast::hash(&text[span.clone()]);
-                if got != *crc {
-                    return Err(StoreError::ChecksumMismatch { expected: *crc, got });
+                Item::Logged { offset, len, crc } => {
+                    let end_of_item = offset + u64::from(*len);
+                    if *offset < read_at || end_of_item > read_at + read.len() as u64 {
+                        let mut read_end = end_of_item;
+                        for next in self.entries(start + i + 1, end) {
+                            let Item::Logged { offset: next, len, .. } = next else { continue };
+                            let next_end = next + u64::from(*len);
+                            let near = *next >= read_end && next - read_end <= MAX_GAP;
+                            if !near || next_end - offset > MAX_READ {
+                                break;
+                            }
+                            read_end = next_end;
+                        }
+                        read_at = *offset;
+                        read.resize((read_end - offset) as usize, 0);
+                        let log = self.log.as_ref().ok_or(StoreError::NotInitialized)?;
+                        log.read_range(*offset, &mut read)?;
+                    }
+                    let bytes = &read[(offset - read_at) as usize..][..*len as usize];
+                    let got = crc32fast::hash(bytes);
+                    if got != *crc {
+                        return Err(StoreError::ChecksumMismatch { expected: *crc, got });
+                    }
+                    text.extend_from_slice(bytes);
                 }
             }
+            spans.push(from..text.len());
         }
         Ok(spans)
     }

@@ -80,6 +80,48 @@ fn items_are_the_ones_the_whole_value_holds() {
     }
 }
 
+/// The byte cache doesn't keep a value this large, so the items must.
+#[test]
+fn a_list_too_large_for_the_byte_cache_is_decoded_once() {
+    let dir = TempDir::new().unwrap();
+    let store = list_store(&dir);
+    for i in 0..4 {
+        let items = (0..17).map(|_| format!("\"{}\"", i.to_string().repeat(1 << 20)).into_bytes());
+        store.append_many_to_state("s", items.collect()).unwrap();
+    }
+    store.clear_state_caches();
+    let before = store.state_reconstruction_count();
+    let value = store.get_state("s").unwrap().unwrap();
+    assert!(value.len() > 64 << 20);
+    assert!(store.get_state("s").unwrap().unwrap() == value);
+    assert_eq!(store.state_reconstruction_count(), before + 1);
+}
+
+/// Items on both sides of what is synced, with another state's records
+/// between them.
+#[test]
+fn one_read_takes_items_across_records_and_the_synced_end() {
+    let dir = TempDir::new().unwrap();
+    let store = list_store(&dir);
+    store.set_auto_snapshot(false);
+    store
+        .register_state(StateRegistration { id: "other".into(), strategy: StateStrategy::Snapshot, initial_value: None })
+        .unwrap();
+    for i in 0..40 {
+        store.update_state("s", StateOperation::Append(format!("\"item {i}\"").into_bytes())).unwrap();
+        store.update_state("other", StateOperation::Set(vec![b'7'; 1 + i * 997])).unwrap();
+        if i == 20 {
+            store.sync().unwrap();
+        }
+    }
+    let expected = format!("[{}]", (0..40).map(|i| format!("\"item {i}\"")).collect::<Vec<_>>().join(","));
+    store.clear_state_caches();
+    assert_eq!(store.get_state("s").unwrap().unwrap(), expected.as_bytes());
+    assert_eq!(store.get_state_slice("s", 19, 3).unwrap().unwrap(), b"[\"item 19\",\"item 20\",\"item 21\"]");
+    store.sync().unwrap();
+    assert_eq!(store.get_state_slice("s", 0, 40).unwrap().unwrap(), expected.as_bytes());
+}
+
 #[test]
 fn an_item_damaged_after_the_list_was_read_is_an_error() {
     let dir = TempDir::new().unwrap();
