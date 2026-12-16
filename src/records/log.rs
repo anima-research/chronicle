@@ -582,6 +582,10 @@ impl RecordLog {
             match &mut error {
                 StoreError::ChecksumMismatch { offset: at, .. } => *at = Some(offset),
                 StoreError::InvalidFormat(text) => *text = format!("record at offset {offset} of records.log: {text}"),
+                // A damaged length can also run into the end of the log.
+                StoreError::Io(io) if io.kind() == ErrorKind::UnexpectedEof => {
+                    *io = std::io::Error::new(io.kind(), format!("record at offset {offset} of records.log: {io}"));
+                }
                 _ => {}
             }
             error
@@ -1503,6 +1507,14 @@ mod tests {
         let error = log.read_at(0).unwrap_err().to_string();
         assert!(error.contains("record at offset 0 of records.log: record payload length 1100"), "{error}");
         assert_eq!(log.read_many_at(&[0]).unwrap_err().to_string(), error);
+
+        // The last record's, within the limit but past the end of the log.
+        let last = log.size() / 3 * 2;
+        file.seek(SeekFrom::Start(last + payload_offset(4) - 4)).unwrap();
+        file.write_all(&1010u32.to_le_bytes()).unwrap();
+        let error = log.read_at(last).unwrap_err();
+        assert!(matches!(&error, StoreError::Io(io) if io.kind() == ErrorKind::UnexpectedEof), "{error:?}");
+        assert!(error.to_string().contains(&format!("record at offset {last} of records.log")), "{error}");
     }
 
     /// Byte offset of the payload within a record, given its type-string length.
