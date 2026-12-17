@@ -983,15 +983,16 @@ impl JsStore {
     /// is replaced, as is a chunked blob's file (see `storeBlobAsync`) whose
     /// chunks are missing, damaged or other bytes; bytes this open store has
     /// stored, or read and checked while storing, may be taken as stored
-    /// without reading their file, until a `getBlob` of them fails. A symbolic
-    /// link at the blob's name is read through, and one that leads nowhere is
-    /// replaced. Throws when something other than a regular file, such as a
-    /// directory, is at the blob's name or a link's target, when its file can't
-    /// be read or is in a blob format version newer than this chronicle reads,
-    /// when writing or syncing the blob fails, and for a content type longer
-    /// than 65,535 bytes. A sync that fails after the blob is in place still
-    /// throws, and storing the blob again before the store closes tries the
-    /// sync again, and so does the next `sync()`, which throws while it fails.
+    /// without reading their file, until a `getBlob` or `getBlobLen` of them
+    /// fails. A symbolic link at the blob's name is read through, and one that
+    /// leads nowhere is replaced. Throws when something other than a regular
+    /// file, such as a directory, is at the blob's name or a link's target,
+    /// when its file can't be read or is in a blob format version newer than
+    /// this chronicle reads, when writing or syncing the blob fails, and for a
+    /// content type longer than 65,535 bytes. A sync that fails after the blob
+    /// is in place still throws, and storing the blob again before the store
+    /// closes tries the sync again, and so does the next `sync()`, which
+    /// throws while it fails.
     #[napi]
     pub fn store_blob(&self, content: Buffer, content_type: String) -> Result<String> {
         let store = self.get_store()?;
@@ -1098,10 +1099,10 @@ impl JsStore {
     }
 
     /// How many bytes `getBlob` returns for this hash, or null for a blob
-    /// that isn't stored, without reading them: only the header of the blob's
-    /// file is read. It throws when the header can't be read, or when the file
-    /// of a blob stored whole is too short for the length it names. Other
-    /// damage shows only when `getBlob` reads the blob.
+    /// that isn't stored. The content isn't read, so damage in it shows only
+    /// in a `getBlob`, as does a chunked blob's missing or damaged chunk. A
+    /// damaged length throws, as it does in `getBlob`: the blob's file tells,
+    /// by its size or, for a chunked blob, by the checksum in it.
     #[napi]
     pub fn get_blob_len(&self, hash: String) -> Result<Option<i64>> {
         let store = self.get_store()?;

@@ -596,19 +596,36 @@ impl BlobStorage {
         read
     }
 
-    /// The length of a blob's content, `None` for a blob that isn't stored,
-    /// read from its file's header alone. So it doesn't say the content is
-    /// whole: a whole blob's file too short for the length it names is
-    /// refused here, and other damage only by [`BlobStorage::get`].
+    /// The length of the content [`get`](Self::get) returns, `None` for a
+    /// blob that isn't stored. Content and chunks aren't read, so damage in
+    /// them shows only in a `get`. The length itself is checked: against the
+    /// file's size for a blob stored whole, which is read as `get` reads it
+    /// when the two don't match, and for a chunked blob by the checks `get`
+    /// makes of the file naming its chunks.
     pub fn content_len(&self, hash: &Hash) -> Result<Option<u64>> {
         if let Some(cached) = self.cache.lock().peek(hash) {
             return Ok(Some(cached.content.len() as u64));
         }
-        let opened = Self::open_file(&self.blob_path(hash));
-        if opened.is_err() {
+        let len = self.stored_len(hash);
+        if len.is_err() {
             self.known.lock().remove(hash);
         }
-        Ok(opened?.map(|(_, header)| header.content_len))
+        len
+    }
+
+    fn stored_len(&self, hash: &Hash) -> Result<Option<u64>> {
+        let path = self.blob_path(hash);
+        let Some((mut file, header)) = Self::open_file(&path)? else {
+            return Ok(None);
+        };
+        if header.version == CHUNKED_VERSION {
+            return Ok(Some(Self::read_chunk_list(&path, &mut file, header)?.len));
+        }
+        let around = whole_file_len(header.content_type.len(), 0);
+        if around + header.content_len == header.file_len {
+            return Ok(Some(header.content_len));
+        }
+        Ok(self.read_blob(hash)?.map(|blob| blob.content.len() as u64))
     }
 
     fn read_blob(&self, hash: &Hash) -> Result<Option<Blob>> {
@@ -790,58 +807,13 @@ impl BlobStorage {
         let Some((mut file, header)) = Self::open_file(path)? else {
             return Ok(None);
         };
-        let Header { file_len, version, content_type: content_type_bytes, content_len } = header;
-        let content_type = String::from_utf8_lossy(&content_type_bytes).into_owned();
-
-        if version == CHUNKED_VERSION {
-            let mut count_bytes = [0u8; 4];
-            file.read_exact(&mut count_bytes)
-                .map_err(read_error(path))?;
-            let count = u32::from_le_bytes(count_bytes);
-            let names = whole_file_len(content_type_bytes.len(), 0) + 4 + u64::from(count) * 32;
-            if file_len != names {
-                return Err(damaged(
-                    path,
-                    &format!("its header names {count} chunks, which takes a file of {names} bytes, and it holds {file_len}"),
-                ));
-            }
-            let mut hashes = vec![0u8; count as usize * 32];
-            file.read_exact(&mut hashes).map_err(read_error(path))?;
-            let mut checksum_bytes = [0u8; 4];
-            file.read_exact(&mut checksum_bytes)
-                .map_err(read_error(path))?;
-            let stored_checksum = u32::from_le_bytes(checksum_bytes);
-            let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&(content_type_bytes.len() as u16).to_le_bytes());
-            hasher.update(&content_type_bytes);
-            hasher.update(&content_len.to_le_bytes());
-            hasher.update(&count_bytes);
-            hasher.update(&hashes);
-            let computed_checksum = hasher.finalize();
-            if stored_checksum != computed_checksum {
-                return Err(damaged(path, "its checksum doesn't match"));
-            }
-            if content_len > u64::from(count) * chunks::MAX_CHUNK as u64 {
-                return Err(damaged(
-                    path,
-                    &format!(
-                        "it names {content_len} bytes of content, more than its {count} chunk(s) of at most {} bytes can hold",
-                        chunks::MAX_CHUNK
-                    ),
-                ));
-            }
-            let chunks = hashes
-                .chunks_exact(32)
-                .map(|bytes| Hash(bytes.try_into().expect("32-byte chunks")))
-                .collect();
-            return Ok(Some(StoredFile::Chunks(ChunkList {
-                content_type,
-                len: content_len,
-                chunks,
-            })));
+        if header.version == CHUNKED_VERSION {
+            let list = Self::read_chunk_list(path, &mut file, header)?;
+            return Ok(Some(StoredFile::Chunks(list)));
         }
+        let content_type = String::from_utf8_lossy(&header.content_type).into_owned();
 
-        let mut content = vec![0u8; content_len as usize];
+        let mut content = vec![0u8; header.content_len as usize];
         file.read_exact(&mut content).map_err(read_error(path))?;
 
         let mut checksum_bytes = [0u8; 4];
@@ -860,6 +832,57 @@ impl BlobStorage {
             content,
             content_type,
         })))
+    }
+
+    /// Read and check what follows the header in a file naming chunks. No
+    /// chunk is read.
+    fn read_chunk_list(path: &Path, file: &mut File, header: Header) -> Result<ChunkList> {
+        let Header { file_len, content_type, content_len, .. } = header;
+        let mut count_bytes = [0u8; 4];
+        file.read_exact(&mut count_bytes)
+            .map_err(read_error(path))?;
+        let count = u32::from_le_bytes(count_bytes);
+        let names = whole_file_len(content_type.len(), 0) + 4 + u64::from(count) * 32;
+        if file_len != names {
+            return Err(damaged(
+                path,
+                &format!("its header names {count} chunks, which takes a file of {names} bytes, and it holds {file_len}"),
+            ));
+        }
+        let mut hashes = vec![0u8; count as usize * 32];
+        file.read_exact(&mut hashes).map_err(read_error(path))?;
+        let mut checksum_bytes = [0u8; 4];
+        file.read_exact(&mut checksum_bytes)
+            .map_err(read_error(path))?;
+        let stored_checksum = u32::from_le_bytes(checksum_bytes);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&(content_type.len() as u16).to_le_bytes());
+        hasher.update(&content_type);
+        hasher.update(&content_len.to_le_bytes());
+        hasher.update(&count_bytes);
+        hasher.update(&hashes);
+        let computed_checksum = hasher.finalize();
+        if stored_checksum != computed_checksum {
+            return Err(damaged(path, "its checksum doesn't match"));
+        }
+        if content_len > u64::from(count) * chunks::MAX_CHUNK as u64 {
+            return Err(damaged(
+                path,
+                &format!(
+                    "it names {content_len} bytes of content, more than its {count} chunk(s) of at most {} bytes can hold",
+                    chunks::MAX_CHUNK
+                ),
+            ));
+        }
+        let chunks = hashes
+            .chunks_exact(32)
+            .map(|bytes| Hash(bytes.try_into().expect("32-byte chunks")))
+            .collect();
+        Ok(ChunkList {
+            content_type: String::from_utf8_lossy(&content_type).into_owned(),
+            len: content_len,
+            chunks,
+        })
     }
 
     /// Remove the staging files that stores killed before their rename left
@@ -1610,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn a_content_len_is_read_from_the_header_alone_in_either_form() {
+    fn a_content_len_reads_neither_content_nor_chunks() {
         let dir = TempDir::new().unwrap();
         let content = varied(200_000, 7);
         let stored = BlobStorage::new(dir.path(), 10).unwrap();
@@ -1618,14 +1641,13 @@ mod tests {
         let chunked = stored.store_chunked(&content[1..], "image/png").unwrap();
         let empty = stored.store(b"", "text/plain").unwrap();
 
-        // Damage past each header: a read of the content would refuse it.
-        for hash in [&whole, &chunked] {
-            let path = stored.blob_path(hash);
-            let mut file = fs::read(&path).unwrap();
-            let last = file.len() - 1;
-            file[last] ^= 0xff;
-            fs::write(&path, file).unwrap();
-        }
+        // Damaged content and a missing chunk: a read of either refuses them.
+        let path = stored.blob_path(&whole);
+        let mut file = fs::read(&path).unwrap();
+        let last = file.len() - 1;
+        file[last] ^= 0xff;
+        fs::write(&path, file).unwrap();
+        fs::remove_file(stored.blob_path(&chunks_named(&stored, &chunked)[1])).unwrap();
         let storage = BlobStorage::new(dir.path(), 10).unwrap();
         assert_eq!(storage.content_len(&whole).unwrap(), Some(200_000));
         assert_eq!(storage.content_len(&chunked).unwrap(), Some(199_999));
@@ -1646,6 +1668,53 @@ mod tests {
         assert!(stored.content_len(&whole).is_err());
         assert_eq!(stored.store(&content, "image/png").unwrap(), whole);
         assert_eq!(stored.get(&whole).unwrap().unwrap().content, content);
+    }
+
+    /// Damage to the length a file names is an error in either form, as it
+    /// is for a `get`, whatever length it leaves there.
+    #[test]
+    fn a_damaged_content_len_is_an_error_in_either_form() {
+        let dir = TempDir::new().unwrap();
+        let mut content = varied(200_000, 7);
+        // Four zero bytes are the checksum of no content, so a whole file
+        // naming none of its bytes passes that check. Its hash tells.
+        content[..4].fill(0);
+        let storage = BlobStorage::new(dir.path(), 10).unwrap();
+        let whole = storage.store(&content, "image/png").unwrap();
+        let chunked = storage.store_chunked(&content[1..], "image/png").unwrap();
+        let at = BLOB_MAGIC.len() + 1 + 2 + "image/png".len();
+
+        for hash in [&whole, &chunked] {
+            let path = storage.blob_path(hash);
+            let file = fs::read(&path).unwrap();
+            let len = u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+            assert_eq!(storage.content_len(hash).unwrap(), Some(len));
+            for damaged_len in [0, len - 1, len + 1, 1 << 53, 1 << 63, u64::MAX] {
+                let mut damaged = file.clone();
+                damaged[at..at + 8].copy_from_slice(&damaged_len.to_le_bytes());
+                fs::write(&path, damaged).unwrap();
+                let read = storage.content_len(hash);
+                assert!(read.is_err(), "{damaged_len} for {len}: {read:?}");
+                assert!(storage.get(hash).is_err(), "{damaged_len} for {len}");
+            }
+            fs::write(&path, &file).unwrap();
+        }
+
+        // The checksum over the list covers the length, so it is checked too.
+        let path = storage.blob_path(&chunked);
+        let mut file = fs::read(&path).unwrap();
+        let last = file.len() - 1;
+        file[last] ^= 0xff;
+        fs::write(&path, file).unwrap();
+        assert!(storage.content_len(&chunked).is_err() && storage.get(&chunked).is_err());
+
+        // Bytes after a whole blob are no part of it: a `get` ignores them.
+        let path = storage.blob_path(&whole);
+        let mut file = fs::read(&path).unwrap();
+        file.extend_from_slice(b"after");
+        fs::write(&path, file).unwrap();
+        assert_eq!(storage.content_len(&whole).unwrap(), Some(200_000));
+        assert_eq!(storage.get(&whole).unwrap().unwrap().content, content);
     }
 
     #[test]
