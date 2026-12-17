@@ -8,10 +8,11 @@
 import mmap, shutil, struct, sys, zlib
 path = sys.argv[1]; apply = '--apply' in sys.argv
 f = open(path, 'rb'); data_size = f.seek(0, 2); f.seek(0)
-def need(n):
+def fits(n):
     at = f.tell()
-    # A torn length can ask for up to 4 GB, so it is checked against the file before the read.
     if n > data_size - at: raise EOFError(f'short read: wanted {n} got {data_size - at} at {at}')
+def need(n):
+    fits(n)
     return f.read(n)
 def read_record():
     start = f.tell()
@@ -23,12 +24,15 @@ def read_record():
     rid, seq, br, ts = struct.unpack('<QQQq', need(32))
     tlen = struct.unpack('<H', need(2))[0]; rtype = need(tlen)
     need(1)  # encoding
-    plen = struct.unpack('<I', need(4))[0]
-    payload = need(plen)
+    # A payload can be up to 4 GB, and so can a torn length: only its checksum is needed, so it is read in pieces.
+    left = struct.unpack('<I', need(4))[0]; fits(left); payload_crc = 0
+    while left:
+        piece = need(min(left, 1 << 20)); left -= len(piece)
+        payload_crc = zlib.crc32(piece, payload_crc)
     cbc = struct.unpack('<H', need(2))[0]; need(8*cbc)
     ltc = struct.unpack('<H', need(2))[0]; need(8*ltc)
     crc = struct.unpack('<I', need(4))[0]
-    if crc != zlib.crc32(payload) & 0xffffffff: raise ValueError(f'crc mismatch for record {rid} at {start}')
+    if crc != payload_crc: raise ValueError(f'crc mismatch for record {rid} at {start}')
     return rid, ts
 def whole_record_after(bad, max_id):
     # As chronicle's open looks for one: a record counts only if its id is above every id before the damage.
@@ -52,7 +56,7 @@ except (EOFError, ValueError) as e:
     follows = whole_record_after(good, max_id)
 print(f'file size:   {data_size}')
 print(f'good bytes:  {good}')
-print(f'trailing junk: {data_size - good}')
+if follows is None: print(f'trailing junk: {data_size - good}')
 print(f'records: {count}, max_id: {max_id}, last_ts: {last_ts}')
 f.close()
 if follows is not None:
