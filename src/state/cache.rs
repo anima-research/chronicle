@@ -296,7 +296,7 @@ pub struct StateItems {
     /// its items.
     pub(super) joins_exactly: bool,
     /// The canonical form of a value that is not known to be canonical,
-    /// computed on first need (see `into_canonical`) and then shared by
+    /// computed on first need (see `canonicalize`) and then shared by
     /// everyone holding this value. Always empty on a canonical value.
     canonical_form: OnceLock<Option<Arc<StateItems>>>,
 }
@@ -339,6 +339,24 @@ impl StateItems {
         let mut item = Vec::new();
         self.read_into(index, index + 1, &mut item)?;
         Ok(Some(item))
+    }
+
+    /// The items at `ordinals`, in the order given, `None` past the end.
+    /// Ordinals that follow one another, given in any order and any number of
+    /// times, are one read, as for `to_json`.
+    pub(super) fn get_many(&self, ordinals: &[usize]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut order: Vec<usize> = (0..ordinals.len()).filter(|&at| ordinals[at] < self.len).collect();
+        order.sort_unstable_by_key(|&at| ordinals[at]);
+        let mut found = vec![None; ordinals.len()];
+        for run in order.chunk_by(|&a, &b| ordinals[b] - ordinals[a] <= 1) {
+            let (first, last) = (ordinals[run[0]], ordinals[run[run.len() - 1]]);
+            let mut text = Vec::new();
+            let spans = self.read_into(first, last + 1, &mut text)?;
+            for &at in run {
+                found[at] = Some(text[spans[ordinals[at] - first].clone()].to_vec());
+            }
+        }
+        Ok(found)
     }
 
     /// Items `start..end`, clamped to the length, as a JSON array.
@@ -413,36 +431,44 @@ impl StateItems {
 
     /// This value with every item in canonical form — the form a
     /// re-materialization after the next write would give each item — as the
-    /// base to derive that next value from. `None` if an item is not valid
-    /// JSON (materialization would fail too) or can't be read.
-    ///
-    /// A value already known canonical is returned as is. Otherwise each
-    /// item is decoded and re-serialized once, and the result is remembered
-    /// on this value, so every branch deriving from the same inherited value
-    /// shares one canonical base instead of building its own. Items (and
-    /// whole chunks) whose bytes were canonical all along are reused, not
-    /// copied: for a value that merely could not be PROVEN canonical — a
-    /// snapshot this store wrote of its own serialization, read back
-    /// verbatim — the canonical form costs a pass over the items and no
-    /// additional memory.
+    /// base to derive that next value from. `None` until `canonicalize` has
+    /// found it, or if an item is not valid JSON (materialization would fail
+    /// too). Reads nothing, so it can be asked for under a lock.
     pub(super) fn into_canonical(self: Arc<Self>) -> Option<Arc<StateItems>> {
         if self.canonical {
             return Some(self);
         }
-        self.canonical_form
-            .get_or_init(|| self.canonicalize().map(Arc::new))
-            .clone()
+        self.canonical_form.get().cloned().flatten()
     }
 
-    fn canonicalize(&self) -> Option<StateItems> {
+    /// Find the value that `into_canonical` gives, for one that isn't known
+    /// canonical: each item is read, decoded and re-serialized once, and the
+    /// result is remembered on this value, so every branch deriving from the
+    /// same inherited value shares one canonical base instead of building its
+    /// own. A failed read is returned and not remembered. Items (and whole
+    /// chunks) whose bytes were canonical all along are reused, not copied:
+    /// for a value that merely could not be PROVEN canonical — a snapshot
+    /// this store wrote of its own serialization, read back verbatim — the
+    /// canonical form costs a pass over the items and no additional memory.
+    pub(super) fn canonicalize(&self) -> Result<()> {
+        if !self.canonical && self.canonical_form.get().is_none() {
+            // Another thread may have set the same form since.
+            let _ = self.canonical_form.set(self.canonical_items()?.map(Arc::new));
+        }
+        Ok(())
+    }
+
+    fn canonical_items(&self) -> Result<Option<StateItems>> {
         let mut chunks = Vec::with_capacity(self.chunks.len());
         for (i, chunk) in self.chunks.iter().enumerate() {
             let mut text = Vec::new();
-            let spans = self.read_into(i * CHUNK, (i + 1) * CHUNK, &mut text).ok()?;
+            let spans = self.read_into(i * CHUNK, (i + 1) * CHUNK, &mut text)?;
             let mut unchanged = true;
             let mut items = Vec::with_capacity(chunk.items.len());
             for (item, span) in chunk.items.iter().zip(spans) {
-                let bytes = reserialized(&text[span.clone()])?;
+                let Some(bytes) = reserialized(&text[span.clone()]) else {
+                    return Ok(None);
+                };
                 if bytes == text[span] {
                     items.push(item.clone());
                 } else {
@@ -456,14 +482,14 @@ impl StateItems {
                 Arc::new(Chunk { items, fields: Mutex::default() })
             });
         }
-        Some(StateItems {
+        Ok(Some(StateItems {
             chunks,
             len: self.len,
             log: self.log.clone(),
             canonical: true,
             joins_exactly: true,
             canonical_form: OnceLock::new(),
-        })
+        }))
     }
 
     pub(super) fn push(&mut self, item: Item) {
@@ -771,8 +797,11 @@ mod tests {
         }
         let value = Arc::new(StateItems::from_items(many.iter().copied(), false));
         assert!(!value.canonical);
+        assert!(Arc::clone(&value).into_canonical().is_none(), "nothing is read for it here");
 
+        value.canonicalize().unwrap();
         let first = Arc::clone(&value).into_canonical().unwrap();
+        value.canonicalize().unwrap();
         let second = Arc::clone(&value).into_canonical().unwrap();
         assert!(Arc::ptr_eq(&first, &second), "one canonical base for everyone deriving from this value");
         assert!(first.canonical);
@@ -795,6 +824,7 @@ mod tests {
 
         // An item that is not JSON has no canonical form.
         let broken = Arc::new(StateItems::from_items([b"{".as_slice()].into_iter(), false));
+        broken.canonicalize().unwrap();
         assert!(broken.into_canonical().is_none());
     }
 }

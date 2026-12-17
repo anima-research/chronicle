@@ -19,6 +19,8 @@ thread_local! {
     /// How many records this thread has begun to decode, so unit tests can
     /// count the reads a pass over the log makes.
     pub(crate) static RECORD_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many parts of records this thread has read with `read_range`.
+    pub(crate) static RANGE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What an open-time scan of the log found and (if a torn tail was recovered)
@@ -532,15 +534,20 @@ impl RecordLog {
     /// the file.
     pub fn read_at(&self, offset: u64) -> Result<Record> {
         #[cfg(test)]
-        {
-            let mut failures = self.read_failures.lock();
-            if *failures > 0 {
-                *failures -= 1;
-                return Err(std::io::Error::other("injected read failure").into());
-            }
-        }
+        self.fail_read_if_told()?;
         let mut file = self.file.write();
         self.read_one(&mut file, offset).map(|(record, _)| record)
+    }
+
+    /// The failure a test asked for with `read_failures`.
+    #[cfg(test)]
+    fn fail_read_if_told(&self) -> Result<()> {
+        let mut failures = self.read_failures.lock();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(std::io::Error::other("injected read failure").into());
+        }
+        Ok(())
     }
 
     /// Read the records at several offsets, in the order given, taking the
@@ -562,6 +569,11 @@ impl RecordLog {
     /// Fill `bytes` from the log at `offset`. No checksum covers a part of a
     /// record, so the caller checks what it reads.
     pub(crate) fn read_range(&self, offset: u64, bytes: &mut [u8]) -> Result<()> {
+        #[cfg(test)]
+        {
+            RANGE_READS.with(|reads| reads.set(reads.get() + 1));
+            self.fail_read_if_told()?;
+        }
         let mut file = self.file.write();
         // As in `read_one`, what isn't synced comes from memory.
         let unsynced = self.unsynced.lock();

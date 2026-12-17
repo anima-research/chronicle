@@ -8,5 +8,5 @@ mod index;
 
 pub use log::{RecordLog, RecoveryReport};
 #[cfg(test)]
-pub(crate) use log::RECORD_DECODES;
+pub(crate) use log::{RANGE_READS, RECORD_DECODES};
 pub use index::RecordIndex;
