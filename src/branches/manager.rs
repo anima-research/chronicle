@@ -98,6 +98,10 @@ pub struct BranchManager {
     /// Last successfully published checkpoint, never seeded just by loading.
     checkpoint: Checkpoint,
 
+    /// The newest state change since `state.bin` was last saved. The file
+    /// names it after the index, where earlier releases don't look.
+    unsaved_update: RwLock<Option<(BranchId, Sequence)>>,
+
     /// In-memory index.
     index: RwLock<BranchIndex>,
 
@@ -130,6 +134,7 @@ impl BranchManager {
         Ok(Self {
             path,
             checkpoint: Checkpoint::default(),
+            unsaved_update: RwLock::new(None),
             index: RwLock::new(index),
             current: RwLock::new(main_id),
         })
@@ -142,6 +147,7 @@ impl BranchManager {
         let manager = Self {
             path: path.clone(),
             checkpoint: Checkpoint::default(),
+            unsaved_update: RwLock::new(None),
             index: RwLock::new(BranchIndex::default()),
             current: RwLock::new(BranchId(1)),
         };
@@ -742,15 +748,32 @@ impl BranchManager {
         self.save_selecting(current_id)
     }
 
-    /// Whether the file is there as this manager last saved it.
-    pub(crate) fn is_saved(&self) -> bool {
-        self.checkpoint.saved_len(&self.path).is_some()
+    pub(crate) fn set_unsaved_update(&self, update: Option<(BranchId, Sequence)>) {
+        *self.unsaved_update.write() = update;
+    }
+
+    /// Refuses if the log, whose highest sequence on each branch is `newest`,
+    /// lacks the state change that the file names. The log was synced first.
+    pub(crate) fn validate_unsaved_update(&self, newest: &HashMap<BranchId, Sequence>) -> Result<()> {
+        match *self.unsaved_update.read() {
+            Some((branch, sequence)) if newest.get(&branch).copied() < Some(sequence) => {
+                Err(StoreError::Corruption(format!(
+                    "branches.bin names a state change at sequence {} on branch {branch:?}, which the \
+                     durable log lacks (torn tail or lost records)",
+                    sequence.0
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn save_selecting(&self, current_id: BranchId) -> Result<()> {
         let index = self.index.read();
         let encoded = rmp_serde::to_vec(&*index)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let update = self.unsaved_update.read().map(|(branch, sequence)| {
+            [branch.0.to_le_bytes(), sequence.0.to_le_bytes()].concat()
+        });
         self.checkpoint.save(
             &self.path,
             &[
@@ -759,6 +782,7 @@ impl BranchManager {
                 &current_id.0.to_le_bytes(),
                 &(encoded.len() as u64).to_le_bytes(),
                 &encoded,
+                &update.unwrap_or_default(),
             ],
         )?;
         Ok(())
@@ -800,6 +824,12 @@ impl BranchManager {
 
         let mut encoded = vec![0u8; len];
         file.read_exact(&mut encoded)?;
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest)?;
+        let rest: Vec<_> = rest.chunks_exact(8).map(|n| u64::from_le_bytes(n.try_into().unwrap())).collect();
+        if let [branch, sequence] = rest[..] {
+            *self.unsaved_update.write() = Some((BranchId(branch), Sequence(sequence)));
+        }
 
         let index: BranchIndex = rmp_serde::from_slice(&encoded)
             .map_err(|e| StoreError::Deserialization(e.to_string()))?;

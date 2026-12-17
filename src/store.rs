@@ -134,7 +134,8 @@ struct WriteState {
     checkpoint_required: bool,
 
     /// The log length from which `sync` saves the checkpoint again. Until
-    /// then it only fsyncs the log, whose tail the next open replays.
+    /// then it leaves `state.bin` and `state-indexes.bin`, and the next open
+    /// replays the log's tail.
     checkpoint_due: u64,
 
     /// State updates recorded since the last save.
@@ -548,6 +549,7 @@ impl Store {
         // Fail loudly if state metadata points past the (possibly truncated)
         // valid log — its offsets would otherwise dereference to garbage.
         state.validate_offsets(log.size())?;
+        branches.validate_unsaved_update(log.max_sequences())?;
 
         // Surface any torn-tail recovery the log performed on open.
         if let Some(rec) = log.recovery() {
@@ -1630,6 +1632,7 @@ impl Store {
             content_preserving,
         )?;
         write.unsaved_updates = write.unsaved_updates.saturating_add(1);
+        self.branches.set_unsaved_update(Some((branch.id, next_seq)));
 
         // Update indices
         self.index.add(
@@ -3406,9 +3409,10 @@ impl Store {
     /// Flushes the record log and publishes the metadata checkpoints
     /// (`state.bin`, `state-indexes.bin` and `branches.bin`). Every save
     /// rewrites them whole, so once the first two pass 1 MiB together, a call
-    /// publishes the three only when the log has grown by the size of those
-    /// two, or by 10,000 state updates, since the last time. Until then an
-    /// open replays the updates from the log. What the log doesn't hold is
+    /// publishes those only when the log has grown by their size, or by 10,000
+    /// state updates, since the last time. Until then an open replays the
+    /// updates from the log, and refuses if the log lacks the newest one, which
+    /// `branches.bin` names. What the log doesn't hold is
     /// published by the next call all the same: a new field index, a deleted
     /// branch's heads leaving `state.bin`, and a file that is gone or
     /// replaced. [`Store::checkpoint`] and a drop always publish. A failure to
@@ -3516,11 +3520,11 @@ impl Store {
             || self.log.size() >= write.checkpoint_due
             || write.unsaved_updates >= MAX_UNSAVED_UPDATES
             || self.state.saved_len().is_none()
-            || !self.branches.is_saved()
         {
             self.sync_locked(&mut write)?;
         } else {
             self.log.sync()?;
+            self.branches.save()?;
         }
         let in_sync = |error: std::io::Error| std::io::Error::new(error.kind(), format!("sync: {error}"));
         if !write.names_synced {
@@ -3622,6 +3626,7 @@ impl Store {
         #[cfg(test)]
         self.run_test_hook("checkpoint: branch list");
         write.branch_list_save_began = true;
+        self.branches.set_unsaved_update(None);
         self.branches.save_selecting(current)?;
         // Deleted branches are now gone from branches.bin, so their chain
         // heads can go too (see `StateManager::retire_branch` for why not
