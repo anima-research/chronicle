@@ -3594,10 +3594,10 @@ impl Store {
     }
 
     /// Drop every cached materialized state value. The next read of each
-    /// state rebuilds it from the log. The field values that searches found
-    /// stay until the store closes, so a search of an unchanged list still
-    /// reads nothing. For tests and memory pressure; never needed for
-    /// correctness.
+    /// state rebuilds it from the log. This call keeps the field values that
+    /// searches found (one set per registered field, for the head last
+    /// searched), so a search of an unchanged list still reads nothing. For
+    /// tests and memory pressure; never needed for correctness.
     pub fn clear_state_caches(&self) {
         self.state.clear_cache()
     }
