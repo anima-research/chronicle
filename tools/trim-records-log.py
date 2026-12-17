@@ -67,7 +67,11 @@ if apply and good < data_size:
     while os.path.exists(junk): n += 1; junk = f'{path}.tail-junk.{n}'
     with open(junk, 'xb') as out, open(path, 'rb') as src:
         src.seek(good); shutil.copyfileobj(src, out)
-    with open(path, 'r+b') as t: t.truncate(good)
+        out.flush(); os.fsync(out.fileno())  # on the disk before the log is cut
+    with open(path, 'r+b') as t:
+        if os.path.getsize(junk) != data_size - good or t.seek(0, 2) != data_size:
+            sys.exit(f'{path} changed while this ran, so nothing was cut. Stop its host first.')
+        t.truncate(good)
     print(f'TRUNCATED to {good}; junk saved to {junk}')
 elif apply:
     print('nothing to trim')
