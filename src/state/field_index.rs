@@ -213,6 +213,8 @@ impl FieldIndexes {
     /// The registrations saved at `path`, by this release or by one that
     /// saved values too, which are skipped. `None` where there is no such
     /// file or it doesn't read: a search then finds the field unregistered.
+    /// The file is read whole. It is small, as only registrations are saved,
+    /// except at the first open after a release that saved values too.
     pub(super) fn load(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         let rest = bytes.strip_prefix(FIELD_INDEX_MAGIC)?.strip_prefix(&[FIELD_INDEX_VERSION])?;

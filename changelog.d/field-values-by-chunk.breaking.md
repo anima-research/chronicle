@@ -4,7 +4,8 @@
   `Result<Option<_>>`, since a query can now read the log.
   `FieldIndexManager` is no longer exported.
 - **Node callers of field queries:** the three queries throw where the log
-  can't be read, and `queryStateIndexRange()` throws for a NaN bound.
-  `registerStateFieldIndex()` no longer throws for a state that isn't a list
-  of JSON items. The queries return `null` for one, and registering the field
-  again doesn't change that.
+  can't be read.
+- **Both:** a range query with a NaN bound is an error. Registering a field no
+  longer fails for a state that isn't a list of JSON items. The queries return
+  `None` (`null` in Node) for one, and registering the field again doesn't
+  change that.

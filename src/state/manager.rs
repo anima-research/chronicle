@@ -1902,7 +1902,9 @@ impl StateManager {
         self.index.read().strategies.len()
     }
 
-    /// Clear the cache (useful for testing or memory pressure).
+    /// Clear the cached state values (useful for testing or memory
+    /// pressure). The field values that searches found are kept: one set per
+    /// registered field, for the head last searched.
     pub fn clear_cache(&self) {
         self.cache.write().clear();
         self.items_cache.write().clear();
