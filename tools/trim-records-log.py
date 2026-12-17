@@ -5,7 +5,7 @@
 # Framing per record: REC\0 | ver(1) | flags(1) | id(8) | seq(8) | branch(8)
 #   | ts(8) | type_len(2) | type | enc(1) | payload_len(4) | payload
 #   | cb_count(2) | cb*8 | lt_count(2) | lt*8 | crc32(payload)(4)
-import mmap, shutil, struct, sys, zlib
+import mmap, os, shutil, struct, sys, zlib
 path = sys.argv[1]; apply = '--apply' in sys.argv
 f = open(path, 'rb'); data_size = f.seek(0, 2); f.seek(0)
 def fits(n):
@@ -63,9 +63,11 @@ if follows is not None:
     print(f'NOT A TORN TAIL: a whole record follows at {follows}. Nothing was cut: a cut at {good} would drop it and all after it.')
     sys.exit(1)
 if apply and good < data_size:
-    with open(path + '.tail-junk', 'wb') as out, open(path, 'rb') as src:
+    junk, n = path + '.tail-junk', 1  # what an earlier run cut off stays
+    while os.path.exists(junk): n += 1; junk = f'{path}.tail-junk.{n}'
+    with open(junk, 'xb') as out, open(path, 'rb') as src:
         src.seek(good); shutil.copyfileobj(src, out)
     with open(path, 'r+b') as t: t.truncate(good)
-    print(f'TRUNCATED to {good}; junk saved to {path}.tail-junk')
+    print(f'TRUNCATED to {good}; junk saved to {junk}')
 elif apply:
     print('nothing to trim')

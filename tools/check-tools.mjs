@@ -432,6 +432,9 @@ try {
   const trimmed = exitsZero('trim-records-log.py', largeLog, '--apply');
   assert.ok(trimmed.out.includes(`TRUNCATED to ${whole};`) && statSync(largeLog).size === whole, `trim-records-log.py should cut only the torn end behind a large record:\n${trimmed.out}`);
   assert.ok(readFileSync(`${largeLog}.tail-junk`).equals(tail), 'trim-records-log.py should keep what it cut');
+  appendFileSync(largeLog, tail.subarray(0, 30));
+  exitsZero('trim-records-log.py', largeLog, '--apply');
+  assert.ok(readFileSync(`${largeLog}.tail-junk`).equals(tail) && readFileSync(`${largeLog}.tail-junk.2`).equals(tail.subarray(0, 30)), 'a second cut should leave what the first one saved');
   // One damaged byte with whole records after it: chronicle refuses that log, and the tool cuts nothing.
   const holed = join(scratch, 'trim-hole');
   cpSync(built, holed, { recursive: true });

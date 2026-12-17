@@ -2,4 +2,5 @@
   the full snapshot of a long list, for damage, and with `--apply` it cut off
   that record and everything after it. It also cut off whole records that follow
   a damaged one. It now reads payloads of any size, and where whole records
-  follow the damage it changes nothing and exits 1.
+  follow the damage it changes nothing and exits 1. A second cut no longer
+  overwrites what the first one saved.
