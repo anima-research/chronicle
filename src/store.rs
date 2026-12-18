@@ -1051,6 +1051,11 @@ impl Store {
         self.blobs.get(hash)
     }
 
+    /// The length of a blob's content, as [`BlobStorage::content_len`] reads it.
+    pub fn blob_len(&self, hash: &Hash) -> Result<Option<u64>> {
+        self.blobs.content_len(hash)
+    }
+
     /// Check if a blob exists.
     pub fn blob_exists(&self, hash: &Hash) -> bool {
         self.blobs.exists(hash)
