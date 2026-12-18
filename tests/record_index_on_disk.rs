@@ -3,9 +3,32 @@
 //! to an old record is an error where the record is read.
 
 use chronicle::{RecordId, RecordInput, Sequence, StateOperation, StateRegistration, StateStrategy, Store, StoreConfig, StoreError};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+
+thread_local! {
+    /// The largest piece of memory this thread has asked for at once.
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Measured;
+
+unsafe impl GlobalAlloc for Measured {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LARGEST.with(|largest| largest.set(largest.get().max(layout.size())));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static MEASURED: Measured = Measured;
 
 fn config(path: &Path) -> StoreConfig {
     StoreConfig { path: path.to_path_buf(), blob_cache_size: 10, create_if_missing: true }
@@ -60,7 +83,10 @@ fn a_store_answers_the_same_with_without_or_with_a_damaged_index() {
     fill(&open(&path), 100);
     let index = path.join("records.idx");
     let saved = fs::read(&index).expect("a closed store of this size has saved its index");
-    let expected = answers(&open(&path));
+    let store = open(&path);
+    let expected = answers(&store);
+    assert_eq!(store.stats().unwrap().index_size_bytes, saved.len() as u64);
+    drop(store);
 
     fs::remove_file(&index).unwrap();
     let store = open(&path);
@@ -191,4 +217,29 @@ fn damage_to_an_old_record_is_an_error_where_it_is_read() {
     drop(open_with_flipped(payload + 50));
     fs::remove_file(path.join("records.idx")).unwrap();
     assert!(matches!(Store::open(config(&path)), Err(StoreError::Corruption(_))));
+}
+
+/// The open reads the last record its saved index covers, whose length may be
+/// damaged like any other.
+#[test]
+fn an_open_takes_no_memory_for_a_damaged_length() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("store");
+    let store = open(&path);
+    fill(&store, 100);
+    store.append(RecordInput::raw("message", b"the last one".to_vec())).unwrap();
+    drop(store);
+
+    let log = path.join("records.log");
+    let mut bytes = fs::read(&log).unwrap();
+    let payload = bytes.windows(12).position(|window| window == b"the last one").unwrap();
+    // 64 MiB more in its length, and as much log after it.
+    bytes[payload - 1] ^= 4;
+    fs::write(&log, &bytes).unwrap();
+    fs::OpenOptions::new().write(true).open(&log).unwrap().set_len(80 << 20).unwrap();
+
+    LARGEST.set(0);
+    let recovered = open(&path).recovery().map(|recovery| recovery.truncated_at);
+    assert_eq!(recovered, Some(payload as u64 - 52), "the damaged record is the log's torn tail");
+    assert!(LARGEST.get() < 32 << 20, "the open asked for {} bytes at once", LARGEST.get());
 }

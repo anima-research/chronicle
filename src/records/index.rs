@@ -2,8 +2,8 @@
 //!
 //! They are kept in memory. `records.idx` holds a copy, in blocks that are
 //! only appended, so that an open reads just the log after the last block.
-//! The file is derived from the log: without it, an open reads the whole log
-//! and writes it again.
+//! The file is derived from the log: without it, an open reads the whole log,
+//! and a log long enough gets the file again.
 
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
@@ -32,11 +32,15 @@ struct Block {
 }
 
 impl Block {
-    /// Whether it has rows, in log order and inside it, as every save writes.
-    fn is_in_order(&self) -> bool {
-        self.rows.first().is_some_and(|row| row.offset == self.start)
-            && self.rows.last().is_some_and(|row| row.offset < self.end)
-            && self.rows.windows(2).all(|rows| rows[0].offset < rows[1].offset && rows[0].id.0 < rows[1].id.0)
+    /// Whether it goes on from `last` as every save does: with a row for each
+    /// record, in log order, and the longest record up to its end.
+    fn follows(&self, last: &Block) -> bool {
+        let ends = self.rows.iter().skip(1).map(|row| row.offset).chain([self.end]);
+        let mut lens = self.rows.iter().zip(ends).map(|(row, end)| end.checked_sub(row.offset).filter(|len| *len > 0));
+        self.start == last.end
+            && self.rows.first().is_some_and(|row| row.offset == self.start)
+            && last.rows.last().into_iter().chain(&self.rows).is_sorted_by(|a, b| a.id.0 < b.id.0)
+            && lens.try_fold(last.longest, |longest, len| Some(longest.max(len?))) == Some(self.longest)
     }
 }
 
@@ -155,7 +159,7 @@ impl RecordIndex {
         if let Ok(file) = File::open(&path) {
             let mut file = BufReader::new(file);
             while let Some((block, len)) = Self::read_block(&mut file) {
-                if block.start != last.end || block.end > log_len {
+                if !block.follows(&last) || block.end > log_len {
                     break;
                 }
                 for row in &block.rows {
@@ -213,8 +217,7 @@ impl RecordIndex {
         if body.len() as u64 != len || crc32fast::hash(&body).to_le_bytes() != checksum {
             return None;
         }
-        let block: Block = rmp_serde::from_slice(&body).ok()?;
-        block.is_in_order().then_some((block, header.len() as u64 + len))
+        Some((rmp_serde::from_slice(&body).ok()?, header.len() as u64 + len))
     }
 
     /// Append the rows that `records.idx` lacks, once they fill a block or
@@ -293,6 +296,11 @@ impl RecordIndex {
     /// Where the indexed part of the log ends.
     pub(crate) fn log_end(&self) -> u64 {
         self.unsaved.lock().block.end
+    }
+
+    /// How much of `records.idx` holds saved rows.
+    pub(crate) fn saved_len(&self) -> u64 {
+        self.unsaved.lock().file_len
     }
 
     /// Length of the longest record.
@@ -556,23 +564,27 @@ mod tests {
     }
 
     #[test]
-    fn a_block_whose_rows_are_out_of_place_is_not_used() {
-        let changes: [fn(&mut Vec<Row>); 5] = [
-            |rows| rows.clear(),
-            |rows| rows[0].offset = 1,
-            |rows| rows[1].offset = 0,
-            |rows| rows[2].offset = u64::MAX,
-            |rows| rows[1].id = RecordId(9),
+    fn a_block_that_does_not_go_on_from_the_one_before_is_not_used() {
+        let changes: [fn(&mut Block); 8] = [
+            |block| block.rows.clear(),
+            |block| block.rows[0].offset += 1,
+            |block| block.rows[1].offset = 0,
+            |block| block.rows[2].offset = u64::MAX,
+            |block| block.rows[1].id = RecordId(9),
+            |block| block.rows[0].id = RecordId(10),
+            |block| block.longest -= 1,
+            |block| block.longest += 1,
         ];
         for (n, change) in changes.into_iter().enumerate() {
             let dir = TempDir::new().unwrap();
             let path = dir.path().join("records.idx");
             let index = load(&path, 30);
-            (0..3).for_each(|n| index.add_record(&record(n), n * 100, (n + 1) * 100));
+            add_and_save(&index, 0..10);
+            add_and_save(&index, 10..13);
             let mut unsaved = index.unsaved.lock();
-            change(&mut unsaved.block.rows);
-            RecordIndex::write_block(&path, 0, &unsaved.block).unwrap();
-            assert_eq!(load(&path, 30).log_end(), 0, "change {n}");
+            change(&mut unsaved.block);
+            RecordIndex::write_block(&path, unsaved.file_len, &unsaved.block).unwrap();
+            assert_eq!(load(&path, 30).log_end(), 1000, "change {n}");
         }
     }
 

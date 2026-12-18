@@ -226,7 +226,7 @@ impl RecordLog {
                 fsync(&file, None)?;
                 RecordIndex::load(index, file_size, |offset| {
                     file.seek(SeekFrom::Start(offset))?;
-                    let record = Self::read_record_bounded(&mut file, file_size - offset)?;
+                    let record = Self::read_record_inner(&mut file, Some(file_size - offset), false)?;
                     Ok((record, file.stream_position()?))
                 })?
             }

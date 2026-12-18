@@ -3360,7 +3360,7 @@ impl Store {
             state_slot_count: self.state.state_count() as u64,
             total_size_bytes: self.log.size() + self.blobs.total_size()?,
             blob_size_bytes: self.blobs.total_size()?,
-            index_size_bytes: 0, // Would need to track this
+            index_size_bytes: self.index.saved_len(),
             log_checked_from: self.log.checked_from,
         })
     }
@@ -3430,9 +3430,9 @@ impl Store {
     /// checkpoint's newest save may not survive a power loss, and the store
     /// logs a warning the first time. On Windows it doesn't wait for the
     /// rename to reach the disk, so after an OS crash or power loss the store
-    /// may open from an earlier checkpoint. The record index is rebuilt on
-    /// startup; checkpoint cost depends on state heads and branch
-    /// metadata.
+    /// may open from an earlier checkpoint. The record index is saved too,
+    /// once enough of the log is new, and an open reads the rest from the log.
+    /// Checkpoint cost depends on state heads and branch metadata.
     ///
     /// On Unix, the first time on each open handle, this also syncs the
     /// directories that hold the store's directory, up to the root of its

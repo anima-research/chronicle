@@ -933,9 +933,10 @@ impl StateManager {
     /// again until a write replaces it or leaves the head unchecked. An
     /// error reading the log is returned, and nothing changes: an I/O error,
     /// or a record of the chain that fails its checksum or whose framing is
-    /// bad, damage that came after open checked every record. A record that
-    /// reads and doesn't decode, or an operation that doesn't apply (an Edit
-    /// past the end), is part of a value that doesn't materialize, as above.
+    /// bad, damage that the open didn't check for or that came after it. A
+    /// record that reads and doesn't decode, or an operation that doesn't
+    /// apply (an Edit past the end), is part of a value that doesn't
+    /// materialize, as above.
     ///
     /// Under `Store::write_lock` no write can move the head, so the count is
     /// the head's. Called without the lock, as a length read and a batch do
