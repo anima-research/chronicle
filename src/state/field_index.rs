@@ -46,10 +46,12 @@ pub(super) enum FieldValues {
 pub(super) type ChunkValues = Arc<[Arc<FieldValues>]>;
 
 impl FieldValues {
-    pub(super) fn read(items: &[Arc<[u8]>], pointer: &str, kind: FieldIndexKind) -> Self {
-        fn values<T: DeserializeOwned + PartialOrd>(items: &[Arc<[u8]>], pointer: &str) -> Vec<(T, u16)> {
+    pub(super) fn read<'a>(items: impl Iterator<Item = &'a [u8]>, pointer: &str, kind: FieldIndexKind) -> Self {
+        fn values<'a, T: DeserializeOwned + PartialOrd>(
+            items: impl Iterator<Item = &'a [u8]>,
+            pointer: &str,
+        ) -> Vec<(T, u16)> {
             let mut values: Vec<(T, u16)> = items
-                .iter()
                 .enumerate()
                 .filter_map(|(at, item)| {
                     let value = at_pointer(std::str::from_utf8(item).ok()?, pointer)?;
@@ -272,7 +274,7 @@ mod tests {
 
     fn found(items: &[Value], pointer: &str, kind: FieldIndexKind) -> ChunkValues {
         let bytes: Vec<Vec<u8>> = items.iter().map(|item| serde_json::to_vec(item).unwrap()).collect();
-        StateItems::from_items(bytes.iter().map(Vec::as_slice), true).field_values(pointer, kind)
+        StateItems::from_items(bytes.iter().map(Vec::as_slice), true).field_values(pointer, kind).unwrap()
     }
 
     #[test]
