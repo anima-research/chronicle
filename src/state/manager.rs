@@ -50,6 +50,7 @@ pub(crate) fn is_non_append_change(op: &StateOperation) -> bool {
             | StateOperation::Edit { .. }
             | StateOperation::Set(_)
             | StateOperation::Delta { .. }
+            | StateOperation::Field { .. }
     )
 }
 
