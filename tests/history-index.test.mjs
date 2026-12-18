@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { JsStore } from '../index.js';
+import { ErrorCode, JsStore } from '../index.js';
 
 const SHARED = 'messages';
 const LOCAL = 'ns/messages';
@@ -412,6 +412,9 @@ test('Missing, wrong-kind and poisoned indexes differ from successful empty quer
   assert.equal(eq(view, SHARED, TIME, String(MS + 1)), null);
   assert.equal(view.getStateIndexValueCounts(SHARED, TIME), null);
   assert.equal(view.queryStateIndexRange(SHARED, TOP, {}), null);
+  for (const bounds of [{ gte: NaN }, { lte: NaN }]) {
+    assert.throws(() => view.queryStateIndexRange(SHARED, TIME, bounds), { code: ErrorCode.InvalidOperation });
+  }
 
   view.appendToState(SHARED, Buffer.from('not JSON'));
   assert.deepEqual([rooms(), time(), counts()], [null, null, null]);
@@ -419,7 +422,7 @@ test('Missing, wrong-kind and poisoned indexes differ from successful empty quer
   assert.equal(time(), null);
   assert.equal(counts(), null);
   for (const [field, kind] of [[TIME, 'number'], [TOP, 'string']]) {
-    assert.throws(() => view.registerStateFieldIndex(SHARED, field, kind));
+    view.registerStateFieldIndex(SHARED, field, kind);
   }
   assert.equal(time(), null);
   assert.equal(rooms(), null);

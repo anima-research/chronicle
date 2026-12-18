@@ -25,6 +25,7 @@ test('Synchronous blob keys address exact bytes independently of MIME or provena
   const emptyKey = store.storeBlob(Buffer.alloc(0), 'application/octet-stream');
   assert.deepEqual(store.getBlob(emptyKey), Buffer.alloc(0));
   assert.equal(store.getBlob(digest('never stored')), null);
+  assert.deepEqual([key, emptyKey, digest('never stored')].map((k) => store.getBlobLen(k)), [2, 0, null]);
 
   const json = '{\n  "bird": "Mésange 🪶",\n  "count": 3\n}\n';
   const saved = store.getBlob(store.storeBlob(Buffer.from(json), 'application/json'));

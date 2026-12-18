@@ -120,10 +120,7 @@ impl RecordIndex {
     pub fn rebuild_from_log(path: impl AsRef<Path>, log: &RecordLog) -> Result<Self> {
         let index = Self::new(path)?;
 
-        // Iterate through all records in the log
-        for result in log.iter() {
-            let (offset, record) = result?;
-
+        log.for_each_buffered(|offset, record| {
             // Add to all indexes
             index.add(
                 record.id,
@@ -134,7 +131,8 @@ impl RecordIndex {
                 &record.caused_by,
                 &record.linked_to,
             );
-        }
+            Ok(())
+        })?;
 
         Ok(index)
     }

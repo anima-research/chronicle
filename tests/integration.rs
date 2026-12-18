@@ -1043,18 +1043,18 @@ fn test_field_index_incremental_maintenance() {
 
     // Range query: timestamp in [20, 40] -> ordinals 1, 2, 3.
     let range = store
-        .query_state_index_range("messages", "/timestamp", Some(20.0), Some(40.0), None, None, false)
+        .query_state_index_range("messages", "/timestamp", Some(20.0), Some(40.0), None, None, false).unwrap()
         .unwrap();
     assert_eq!(range, vec![1, 2, 3]);
 
     // Equality query: channelId == "c1" -> ordinals 0, 2, 4.
     let eq = store
-        .query_state_index_eq("messages", "/channelId", "c1", None, None)
+        .query_state_index_eq("messages", "/channelId", "c1", None, None).unwrap()
         .unwrap();
     assert_eq!(eq, vec![0, 2, 4]);
 
     // Value counts.
-    let mut counts = store.get_state_index_value_counts("messages", "/channelId").unwrap();
+    let mut counts = store.get_state_index_value_counts("messages", "/channelId").unwrap().unwrap();
     counts.sort();
     assert_eq!(
         counts,
@@ -1075,7 +1075,7 @@ fn test_field_index_incremental_maintenance() {
         )
         .unwrap();
     assert_eq!(
-        store.query_state_index_eq("messages", "/channelId", "c2", None, None).unwrap(),
+        store.query_state_index_eq("messages", "/channelId", "c2", None, None).unwrap().unwrap(),
         vec![1, 5]
     );
 
@@ -1091,11 +1091,11 @@ fn test_field_index_incremental_maintenance() {
         )
         .unwrap();
     assert_eq!(
-        store.query_state_index_eq("messages", "/channelId", "c2", None, None).unwrap(),
+        store.query_state_index_eq("messages", "/channelId", "c2", None, None).unwrap().unwrap(),
         vec![5]
     );
     assert_eq!(
-        store.query_state_index_eq("messages", "/channelId", "c1", None, None).unwrap(),
+        store.query_state_index_eq("messages", "/channelId", "c1", None, None).unwrap().unwrap(),
         vec![0, 1, 2, 4]
     );
 
@@ -1111,29 +1111,29 @@ fn test_field_index_incremental_maintenance() {
     assert_eq!(item_at(&store, "messages", 3)["channelId"], "c2");
 
     let mut c1_after = store
-        .query_state_index_eq("messages", "/channelId", "c1", None, None)
+        .query_state_index_eq("messages", "/channelId", "c1", None, None).unwrap()
         .unwrap();
     c1_after.sort();
     assert_eq!(c1_after, vec![0, 2]);
     assert_eq!(
-        store.query_state_index_eq("messages", "/channelId", "c2", None, None).unwrap(),
+        store.query_state_index_eq("messages", "/channelId", "c2", None, None).unwrap().unwrap(),
         vec![3]
     );
     assert_eq!(
-        store.query_state_index_eq("messages", "/channelId", "c3", None, None).unwrap(),
+        store.query_state_index_eq("messages", "/channelId", "c3", None, None).unwrap().unwrap(),
         vec![1]
     );
 
     // Number index shifted the same way: ts=30 now at ordinal 0, ts=60 at ordinal 3.
     assert_eq!(
         store
-            .query_state_index_range("messages", "/timestamp", Some(30.0), Some(30.0), None, None, false)
+            .query_state_index_range("messages", "/timestamp", Some(30.0), Some(30.0), None, None, false).unwrap()
             .unwrap(),
         vec![0]
     );
     assert_eq!(
         store
-            .query_state_index_range("messages", "/timestamp", Some(60.0), Some(60.0), None, None, false)
+            .query_state_index_range("messages", "/timestamp", Some(60.0), Some(60.0), None, None, false).unwrap()
             .unwrap(),
         vec![3]
     );
@@ -1174,7 +1174,7 @@ fn test_field_index_survives_snapshot_compaction() {
     store.compact_state("messages").unwrap();
 
     let result = store
-        .query_state_index_range("messages", "/timestamp", Some(10.0), Some(30.0), None, None, false)
+        .query_state_index_range("messages", "/timestamp", Some(10.0), Some(30.0), None, None, false).unwrap()
         .unwrap();
     assert_eq!(result, vec![1, 2, 3]);
 
@@ -1187,7 +1187,7 @@ fn test_field_index_survives_snapshot_compaction() {
         .unwrap();
     assert_eq!(
         store
-            .query_state_index_range("messages", "/timestamp", Some(999.0), None, None, None, false)
+            .query_state_index_range("messages", "/timestamp", Some(999.0), None, None, None, false).unwrap()
             .unwrap(),
         vec![5]
     );
@@ -1243,10 +1243,10 @@ fn test_field_index_persists_across_reopen() {
     {
         let store = Store::open(config.clone()).unwrap();
 
-        let eq = store.query_state_index_eq("messages", "/channelId", "a", None, None).unwrap();
+        let eq = store.query_state_index_eq("messages", "/channelId", "a", None, None).unwrap().unwrap();
         assert_eq!(eq, vec![0, 2]);
         let range = store
-            .query_state_index_range("messages", "/timestamp", Some(50.0), None, None, None, false)
+            .query_state_index_range("messages", "/timestamp", Some(50.0), None, None, None, false).unwrap()
             .unwrap();
         assert_eq!(range, vec![1, 2]);
 
@@ -1256,7 +1256,7 @@ fn test_field_index_persists_across_reopen() {
             .register_state_field_index("messages", "/timestamp", FieldIndexKind::Number)
             .unwrap();
         let range_again = store
-            .query_state_index_range("messages", "/timestamp", Some(50.0), None, None, None, false)
+            .query_state_index_range("messages", "/timestamp", Some(50.0), None, None, None, false).unwrap()
             .unwrap();
         assert_eq!(range_again, vec![1, 2]);
 
@@ -1270,7 +1270,7 @@ fn test_field_index_persists_across_reopen() {
             )
             .unwrap();
         let eq_after_append = store
-            .query_state_index_eq("messages", "/channelId", "a", None, None)
+            .query_state_index_eq("messages", "/channelId", "a", None, None).unwrap()
             .unwrap();
         assert_eq!(eq_after_append, vec![0, 2, 3]);
 
@@ -1281,7 +1281,7 @@ fn test_field_index_persists_across_reopen() {
     // and the index still reflects it without any re-registration at all.
     {
         let store = Store::open(config).unwrap();
-        let eq = store.query_state_index_eq("messages", "/channelId", "a", None, None).unwrap();
+        let eq = store.query_state_index_eq("messages", "/channelId", "a", None, None).unwrap().unwrap();
         assert_eq!(eq, vec![0, 2, 3]);
     }
 }
@@ -1336,7 +1336,7 @@ fn test_field_index_missing_or_stale_file_starts_empty() {
     {
         let store = Store::open(config.clone()).unwrap();
         let result =
-            store.query_state_index_range("messages", "/timestamp", None, None, None, None, false);
+            store.query_state_index_range("messages", "/timestamp", None, None, None, None, false).unwrap();
         assert_eq!(result, None);
 
         // Re-registering after a corrupt-file open works normally.
@@ -1344,7 +1344,7 @@ fn test_field_index_missing_or_stale_file_starts_empty() {
             .register_state_field_index("messages", "/timestamp", FieldIndexKind::Number)
             .unwrap();
         let result = store
-            .query_state_index_range("messages", "/timestamp", None, None, None, None, false)
+            .query_state_index_range("messages", "/timestamp", None, None, None, None, false).unwrap()
             .unwrap();
         assert_eq!(result, vec![0]);
 
@@ -1356,7 +1356,7 @@ fn test_field_index_missing_or_stale_file_starts_empty() {
     std::fs::remove_file(&index_path).unwrap();
     let store = Store::open(config).unwrap();
     let result =
-        store.query_state_index_range("messages", "/timestamp", None, None, None, None, false);
+        store.query_state_index_range("messages", "/timestamp", None, None, None, None, false).unwrap();
     assert_eq!(result, None);
 }
 
@@ -1414,7 +1414,7 @@ fn test_field_index_delta_snapshot_does_not_double_index() {
     // one per distinct timestamp — never 18 (12 real + 6 double-indexed by
     // the two deltas), and no ordinal must appear twice.
     let all = store
-        .query_state_index_range("messages", "/ts", None, None, None, None, false)
+        .query_state_index_range("messages", "/ts", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(
         all.len(),
@@ -1438,7 +1438,7 @@ fn test_field_index_delta_snapshot_does_not_double_index() {
                 None,
                 None,
                 false,
-            )
+            ).unwrap()
             .unwrap();
         assert_eq!(matches, vec![i], "ts={} must map to exactly ordinal {}, not a duplicate", i, i);
     }
@@ -1476,7 +1476,7 @@ fn test_field_index_cross_branch_writes_do_not_contaminate() {
         .register_state_field_index("messages", "/v", FieldIndexKind::Number)
         .unwrap();
     let main_before = store
-        .query_state_index_range("messages", "/v", None, None, None, None, false)
+        .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(main_before, vec![0, 1, 2]);
 
@@ -1494,7 +1494,7 @@ fn test_field_index_cross_branch_writes_do_not_contaminate() {
     // Side branch's own view is unindexed (index was registered on main) —
     // querying it returns None, never side's ordinals mislabeled as main's.
     assert_eq!(
-        store.query_state_index_range("messages", "/v", None, None, None, None, false),
+        store.query_state_index_range("messages", "/v", None, None, None, None, false).unwrap(),
         None,
         "writing on a branch that never registered this index must not manufacture one"
     );
@@ -1505,14 +1505,14 @@ fn test_field_index_cross_branch_writes_do_not_contaminate() {
     // ordinals, not reporting ordinals 3/4 that don't exist on main.
     store.switch_branch("main").unwrap();
     let after_side_writes =
-        store.query_state_index_range("messages", "/v", None, None, None, None, false);
+        store.query_state_index_range("messages", "/v", None, None, None, None, false).unwrap();
     assert_eq!(
         after_side_writes,
         Some(vec![0, 1, 2]),
         "a cross-branch write must leave the index neither dropped nor silently wrong"
     );
     assert_eq!(
-        store.query_state_index_range("messages", "/v", Some(100.0), None, None, None, false),
+        store.query_state_index_range("messages", "/v", Some(100.0), None, None, None, false).unwrap(),
         Some(vec![]),
         "side's values must not be visible through main's index"
     );
@@ -1522,7 +1522,7 @@ fn test_field_index_cross_branch_writes_do_not_contaminate() {
         .register_state_field_index("messages", "/v", FieldIndexKind::Number)
         .unwrap();
     let main_after = store
-        .query_state_index_range("messages", "/v", None, None, None, None, false)
+        .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(main_after, vec![0, 1, 2], "re-registered index must reflect ONLY main's 3 items");
 
@@ -1532,7 +1532,7 @@ fn test_field_index_cross_branch_writes_do_not_contaminate() {
         .update_state("messages", StateOperation::Redact { start: 0, end: 1 })
         .unwrap();
     let main_final = store
-        .query_state_index_range("messages", "/v", None, None, None, None, false)
+        .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(main_final, vec![0, 1], "redact on main must only ever see main's own 2 remaining items");
 }
@@ -1582,10 +1582,10 @@ fn test_field_index_create_branch_at_does_not_contaminate() {
     // by the time-travel branch's append: still present (per-branch indexes;
     // it used to be dropped here) and without a phantom extra ordinal.
     store.switch_branch("main").unwrap();
-    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false);
+    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false).unwrap();
     assert_eq!(result, Some(vec![0, 1, 2, 3]));
     assert_eq!(
-        store.query_state_index_range("messages", "/v", Some(999.0), None, None, None, false),
+        store.query_state_index_range("messages", "/v", Some(999.0), None, None, None, false).unwrap(),
         Some(vec![])
     );
 
@@ -1593,7 +1593,7 @@ fn test_field_index_create_branch_at_does_not_contaminate() {
         .register_state_field_index("messages", "/v", FieldIndexKind::Number)
         .unwrap();
     let main_after = store
-        .query_state_index_range("messages", "/v", None, None, None, None, false)
+        .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(main_after, vec![0, 1, 2, 3], "main's index must reflect only main's own 4 items");
 }
@@ -1655,7 +1655,7 @@ fn test_field_index_pure_read_after_switch_does_not_leak_other_branch() {
         .register_state_field_index("messages", "/v", FieldIndexKind::Number)
         .unwrap();
     let main_registered = store
-        .query_state_index_range("messages", "/v", None, None, None, None, false)
+        .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(main_registered, vec![0, 1, 2]);
 
@@ -1667,7 +1667,7 @@ fn test_field_index_pure_read_after_switch_does_not_leak_other_branch() {
     // read here — no append, no edit, no redact happened on side after the
     // switch — must not serve main's index/ordinals, and must not answer
     // with an ordinal (3) that doesn't even exist on main.
-    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false);
+    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false).unwrap();
     assert_eq!(
         result, None,
         "a pure read after switch_branch, with no intervening write, must never serve the \
@@ -1677,7 +1677,7 @@ fn test_field_index_pure_read_after_switch_does_not_leak_other_branch() {
     // Switching back to main still serves main's own, correct index.
     store.switch_branch("main").unwrap();
     let main_again = store
-        .query_state_index_range("messages", "/v", None, None, None, None, false)
+        .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(main_again, vec![0, 1, 2]);
 }
@@ -1686,13 +1686,14 @@ fn test_field_index_pure_read_after_switch_does_not_leak_other_branch() {
 // be served on load (bug 2, round 2) ---
 
 #[test]
-fn test_field_index_stale_but_parseable_persisted_file_is_not_served() {
+fn test_field_index_from_an_older_persisted_file_is_current() {
     // Distinct from `test_field_index_missing_or_stale_file_starts_empty`
     // above: THAT test corrupts the file so it fails to PARSE. This test
-    // uses a `state-indexes.bin` that parses perfectly fine — it's simply
-    // one head behind the real state.bin, simulating either the swallowed
-    // field-index-save-failure crash window `StateManager::save` documents,
-    // or an older backup being restored over a newer one.
+    // uses a `state-indexes.bin` that parses perfectly fine but was saved one
+    // head behind the real state.bin, as after a failed save of that file
+    // (which `StateManager::save` only logs), or an older backup restored
+    // over a newer one. It names fields, not values, so a search still
+    // answers for the state's current value.
     let dir = TempDir::new().unwrap();
     let config = StoreConfig {
         path: dir.path().join("store"),
@@ -1728,7 +1729,7 @@ fn test_field_index_stale_but_parseable_persisted_file_is_not_served() {
 
         assert_eq!(
             store
-                .query_state_index_range("messages", "/v", None, None, None, None, false)
+                .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
                 .unwrap(),
             vec![0]
         );
@@ -1752,7 +1753,7 @@ fn test_field_index_stale_but_parseable_persisted_file_is_not_served() {
         // Sanity: the (still-fresh, in-session) index already reflects 2.
         assert_eq!(
             store
-                .query_state_index_range("messages", "/v", None, None, None, None, false)
+                .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
                 .unwrap(),
             vec![0, 1]
         );
@@ -1764,26 +1765,19 @@ fn test_field_index_stale_but_parseable_persisted_file_is_not_served() {
     // correctly at 2 items.
     std::fs::write(&index_path, &stale_snapshot).unwrap();
 
-    // Session 3: reopen. The real slot has 2 items; the stale-but-valid
-    // index file claims to reflect the state as of 1 item. It must be
-    // dropped on load (head_offset mismatch), not served as if current.
+    // Session 3: reopen. The real slot has 2 items, and the index file was
+    // saved when it had 1.
     let store = Store::open(config).unwrap();
     assert_eq!(store.get_state_len("messages").unwrap().unwrap(), 2);
 
-    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false);
-    assert_eq!(
-        result, None,
-        "a structurally-valid-but-stale index (head_offset behind the real chain) must not \
-         be served — confidently answering Some([0]) here would silently miss ordinal 1"
-    );
+    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false).unwrap();
+    assert_eq!(result, Some(vec![0, 1]), "Some([0]) here would silently miss ordinal 1");
 
-    // Re-registering after the stale file is dropped recovers a correct,
-    // fully up-to-date index.
     store
         .register_state_field_index("messages", "/v", FieldIndexKind::Number)
         .unwrap();
     let rebuilt = store
-        .query_state_index_range("messages", "/v", None, None, None, None, false)
+        .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
         .unwrap();
     assert_eq!(rebuilt, vec![0, 1]);
 }
@@ -1821,7 +1815,7 @@ fn test_field_index_delta_operation_rebuilds_index_live() {
         .unwrap();
     assert_eq!(
         store
-            .query_state_index_range("cfg", "/v", Some(1.0), Some(1.0), None, None, false)
+            .query_state_index_range("cfg", "/v", Some(1.0), Some(1.0), None, None, false).unwrap()
             .unwrap(),
         vec![0]
     );
@@ -1846,14 +1840,14 @@ fn test_field_index_delta_operation_rebuilds_index_live() {
     // confidently answering against the pre-Delta content.
     assert_eq!(
         store
-            .query_state_index_range("cfg", "/v", Some(1.0), Some(1.0), None, None, false)
+            .query_state_index_range("cfg", "/v", Some(1.0), Some(1.0), None, None, false).unwrap()
             .unwrap(),
         Vec::<u32>::new(),
         "old value must no longer match after a Delta replace"
     );
     assert_eq!(
         store
-            .query_state_index_range("cfg", "/v", Some(2.0), Some(2.0), None, None, false)
+            .query_state_index_range("cfg", "/v", Some(2.0), Some(2.0), None, None, false).unwrap()
             .unwrap(),
         vec![0],
         "new value must be found immediately after a Delta replace, live, no reopen"
@@ -1910,7 +1904,7 @@ fn test_field_index_survives_reopen_after_delta_snapshot_only() {
         // round's fix too).
         assert_eq!(
             store
-                .query_state_index_range("messages", "/v", None, None, None, None, false)
+                .query_state_index_range("messages", "/v", None, None, None, None, false).unwrap()
                 .unwrap(),
             vec![0, 1, 2, 3]
         );
@@ -1918,14 +1912,10 @@ fn test_field_index_survives_reopen_after_delta_snapshot_only() {
         store.sync().unwrap();
     }
 
-    // Reopen with NO further mutation on either branch. Before this fix,
-    // the DeltaSnapshot's no-op (correctly not touching by_ordinal/reverse
-    // index) ALSO left the index's tracked head_offset behind the real
-    // chain's current head (now the DeltaSnapshot record) — so
-    // `prune_stale`, run on this very reopen, would wrongly discard an
-    // otherwise 100% correct index.
+    // Reopen with NO further mutation on either branch. The head is now the
+    // DeltaSnapshot's record, which changed no item.
     let store = Store::open(config).unwrap();
-    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false);
+    let result = store.query_state_index_range("messages", "/v", None, None, None, None, false).unwrap();
     assert_eq!(
         result,
         Some(vec![0, 1, 2, 3]),
@@ -1994,7 +1984,7 @@ fn test_register_field_index_idempotent_reregistration_skips_materialization() {
         .unwrap();
     assert_eq!(store.state_reconstruction_count(), rebuilds);
     assert_eq!(
-        store.query_state_index_range("messages", "/v", Some(7.0), Some(9.0), None, None, false),
+        store.query_state_index_range("messages", "/v", Some(7.0), Some(9.0), None, None, false).unwrap(),
         Some(vec![7, 8, 9])
     );
 }
