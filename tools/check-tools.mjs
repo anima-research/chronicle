@@ -435,6 +435,21 @@ try {
   appendFileSync(largeLog, tail.subarray(0, 30));
   exitsZero('trim-records-log.py', largeLog, '--apply');
   assert.ok(readFileSync(`${largeLog}.tail-junk`).equals(tail) && readFileSync(`${largeLog}.tail-junk.2`).equals(tail.subarray(0, 30)), 'a second cut should leave what the first one saved');
+  // A record that a running host writes once the end has been saved would be in neither file after a cut.
+  const grownLog = join(scratch, 'trim-grown.log');
+  const torn = Buffer.concat([readFileSync(join(built, 'records.log')), tail]);
+  writeFileSync(grownLog, torn);
+  const grown = python(['-c', `
+import runpy, shutil, sys
+copy = shutil.copyfileobj
+def then_the_host_writes(src, out):
+    copy(src, out)
+    with open(sys.argv[1], 'ab') as log: log.write(b'more')
+shutil.copyfileobj = then_the_host_writes
+runpy.run_path(${JSON.stringify(join(tools, 'trim-records-log.py'))}, run_name='__main__')
+`, grownLog, '--apply']);
+  assert.ok(grown.status === 1 && grown.err.includes('changed while this ran, so nothing was cut'), `trim-records-log.py on a log that grew exited ${grown.status}:\n${grown.out}${grown.err}`);
+  assert.ok(readFileSync(grownLog).equals(Buffer.concat([torn, Buffer.from('more')])), 'trim-records-log.py should leave a log that grew as it is');
   // One damaged byte with whole records after it: chronicle refuses that log, and the tool cuts nothing.
   const holed = join(scratch, 'trim-hole');
   cpSync(built, holed, { recursive: true });
