@@ -276,6 +276,10 @@ pub struct JsStoreStats {
     pub state_slot_count: i64,
     pub total_size_bytes: i64,
     pub blob_size_bytes: i64,
+    /// Where in `records.log` the open began to check it, 0 if it checked it
+    /// all. `records.idx` covers what comes before; delete that file before an
+    /// open to have the whole log checked.
+    pub log_checked_from: i64,
 }
 
 /// What the most recent `open` had to recover, surfaced to JavaScript:
@@ -1844,6 +1848,7 @@ impl JsStore {
             state_slot_count: stats.state_slot_count as i64,
             total_size_bytes: stats.total_size_bytes as i64,
             blob_size_bytes: stats.blob_size_bytes as i64,
+            log_checked_from: stats.log_checked_from as i64,
         })
     }
 

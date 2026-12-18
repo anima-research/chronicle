@@ -1,12 +1,12 @@
 //! Append-only record log.
 
+use super::RecordIndex;
 use crate::error::{Result, StoreError};
 use crate::types::{BranchId, PayloadEncoding, Record, RecordId, RecordInput, Sequence, Timestamp};
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Magic bytes for record log.
 const LOG_MAGIC: &[u8; 4] = b"REC\0";
@@ -56,20 +56,6 @@ pub struct RecoveryReport {
     pub updates_on_missing_branches: u64,
 }
 
-/// Outcome of a full validating scan of the log.
-struct ScanResult {
-    /// Maximum record ID observed across all valid records.
-    max_id: u64,
-    /// Byte length of the valid prefix (== file_size when nothing was torn).
-    valid_len: u64,
-    /// Count of valid records.
-    valid_records: u64,
-    /// Maximum sequence observed per branch — used to reconcile branch heads
-    /// against the durable log (a stale `branches.bin` or a torn tail can leave
-    /// the persisted head disagreeing with what the log actually holds).
-    branch_max_seq: HashMap<BranchId, Sequence>,
-}
-
 /// Append-only record log.
 pub struct RecordLog {
 
@@ -81,6 +67,12 @@ pub struct RecordLog {
 
     /// Current file size (for appending).
     file_size: RwLock<u64>,
+
+    /// Length of the longest record so far, which limits a read.
+    longest: RwLock<u64>,
+
+    /// Where the open began to check the log. The saved index covers the rest.
+    pub(crate) checked_from: u64,
 
     /// Number of writes since last sync.
     writes_since_sync: RwLock<u64>,
@@ -121,10 +113,6 @@ pub struct RecordLog {
     /// reading, so unit tests can stand in for a failing device.
     #[cfg(test)]
     pub(crate) read_failures: Mutex<u64>,
-
-    /// Highest sequence seen per branch during the open scan. Immutable after
-    /// open; `Store::open` reconciles branch heads against this.
-    branch_max_seq: HashMap<BranchId, Sequence>,
 
     /// If a torn tail was recovered on open, what was dropped. `None` otherwise.
     recovery: Option<RecoveryReport>,
@@ -192,78 +180,105 @@ impl RecordLog {
     /// Corruption in the *middle* of the log — a bad record with valid records
     /// after it — is NOT auto-recoverable and fails with `StoreError::Corruption`.
     pub fn open_with_sync_interval(path: impl AsRef<Path>, sync_interval: u64) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Ok(Self::open_from(path.as_ref(), sync_interval, None)?.0)
+    }
 
+    /// Open or create the log at `path` with its record index, saved at
+    /// `index`. Of the records that file covers, only the last is read, to
+    /// see that the two belong together. The records after them are
+    /// validated as [`RecordLog::open`] validates all of them.
+    pub(crate) fn open_indexed(path: &Path, index: PathBuf) -> Result<(Self, RecordIndex)> {
+        Self::open_from(path, Self::DEFAULT_SYNC_INTERVAL, Some(index))
+    }
+
+    fn open_from(path: &Path, sync_interval: u64, index: Option<PathBuf>) -> Result<(Self, RecordIndex)> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .open(&path)?;
+            .open(path)?;
 
         let metadata = file.metadata()?;
         let file_size = metadata.len();
 
+        let fsync = |file: &File, recovery: Option<&RecoveryReport>| {
+            Self::fsync_at_open(file).map_err(|error| {
+                let truncated = match recovery {
+                    Some(report) => format!(
+                        ". Before the fsync, this open truncated a torn tail of {} bytes after the \
+                         last whole record, and a later open won't report that either",
+                        report.dropped_bytes
+                    ),
+                    None => String::new(),
+                };
+                StoreError::DurabilityLost(format!(
+                    "fsync of the record log {} at open failed ({error}): records written to it \
+                     before this open may not be on the disk, and a later open won't report this \
+                     failure again{truncated}",
+                    path.display()
+                ))
+            })
+        };
+
+        let index = match index {
+            Some(index) => {
+                // The scan saves rows, and only for records on the disk.
+                fsync(&file, None)?;
+                RecordIndex::load(index, file_size, |offset| {
+                    file.seek(SeekFrom::Start(offset))?;
+                    let record = Self::read_record_inner(&mut file, Some(file_size - offset), false)?;
+                    Ok((record, file.stream_position()?))
+                })?
+            }
+            None => RecordIndex::new(path)?,
+        };
+
+        let checked_from = index.log_end();
+
         // Validate the log and determine the next record ID. Recovers a torn
         // tail record (crash mid-append) by truncating to the last valid
         // record; fails on mid-log corruption.
-        let (next_id, file_size, branch_max_seq, recovery) = if file_size > 0 {
-            let scan = Self::scan_log(&mut file, &path, file_size)?;
-            let recovery = if scan.valid_len < file_size {
-                let dropped = file_size - scan.valid_len;
-                tracing::warn!(
-                    path = %path.display(),
-                    truncated_at = scan.valid_len,
-                    dropped_bytes = dropped,
-                    valid_records = scan.valid_records,
-                    "record log tail was torn (crash during append); truncating ALL bytes \
-                     after the last valid record. Up to `sync_interval` un-fsynced records may \
-                     be lost, and bit-rot in the final fsynced record is indistinguishable from \
-                     a tear and is dropped the same way"
-                );
-                file.set_len(scan.valid_len)?;
-                Some(RecoveryReport {
-                    truncated_at: scan.valid_len,
-                    dropped_bytes: dropped,
-                    valid_records: scan.valid_records,
-                    unregistered_states: Vec::new(),
-                    undecodable_state_updates: 0,
-                    updates_on_missing_branches: 0,
-                })
-            } else {
-                None
-            };
-            (scan.max_id + 1, scan.valid_len, scan.branch_max_seq, recovery)
+        Self::scan_log(&mut file, path, file_size, &index)?;
+        let valid_len = index.log_end();
+        let recovery = if valid_len < file_size {
+            let dropped = file_size - valid_len;
+            let valid_records = index.count() as u64;
+            tracing::warn!(
+                path = %path.display(),
+                truncated_at = valid_len,
+                dropped_bytes = dropped,
+                valid_records,
+                "record log tail was torn (crash during append); truncating ALL bytes \
+                 after the last valid record. Up to `sync_interval` un-fsynced records may \
+                 be lost, and bit-rot in the final fsynced record is indistinguishable from \
+                 a tear and is dropped the same way"
+            );
+            file.set_len(valid_len)?;
+            Some(RecoveryReport {
+                truncated_at: valid_len,
+                dropped_bytes: dropped,
+                valid_records,
+                unregistered_states: Vec::new(),
+                undecodable_state_updates: 0,
+                updates_on_missing_branches: 0,
+            })
         } else {
-            (1, 0, HashMap::new(), None)
+            None
         };
+        fsync(&file, recovery.as_ref())?;
 
-        Self::fsync_at_open(&file).map_err(|error| {
-            let truncated = match &recovery {
-                Some(report) => format!(
-                    ". Before the fsync, this open truncated a torn tail of {} bytes after the \
-                     last whole record, and a later open won't report that either",
-                    report.dropped_bytes
-                ),
-                None => String::new(),
-            };
-            StoreError::DurabilityLost(format!(
-                "fsync of the record log {} at open failed ({error}): records written to it \
-                 before this open may not be on the disk, and a later open won't report this \
-                 failure again{truncated}",
-                path.display()
-            ))
-        })?;
-
-        Ok(Self {
+        let log = Self {
             file: RwLock::new(file),
-            next_id: RwLock::new(next_id),
-            file_size: RwLock::new(file_size),
+            next_id: RwLock::new(index.max_id() + 1),
+            file_size: RwLock::new(valid_len),
+            longest: RwLock::new(index.longest()),
+            checked_from,
             writes_since_sync: RwLock::new(0),
             sync_interval: if sync_interval == 0 { 1 } else { sync_interval },
             sync_bytes: Self::SYNC_BYTES,
             durability_failure: Mutex::new(None),
             unsynced: Mutex::new(Unsynced {
-                synced_len: file_size,
+                synced_len: valid_len,
                 bytes: Vec::new(),
             }),
             #[cfg(test)]
@@ -274,19 +289,9 @@ impl RecordLog {
             write_failures: Mutex::new(0),
             #[cfg(test)]
             read_failures: Mutex::new(0),
-            branch_max_seq,
             recovery,
-        })
-    }
-
-    /// Highest sequence observed per branch during the open scan.
-    ///
-    /// `Store::open` reconciles `BranchManager` heads against this so a stale
-    /// `branches.bin` (only written on sync/Drop) can never hand out a sequence
-    /// already occupied by a durable record, nor leave a persisted head pointing
-    /// past a truncated tail.
-    pub fn max_sequences(&self) -> &HashMap<BranchId, Sequence> {
-        &self.branch_max_seq
+        };
+        Ok((log, index))
     }
 
     /// Recovery report if a torn tail was truncated on open, else `None`.
@@ -360,6 +365,9 @@ impl RecordLog {
             (offset + (unsynced.bytes.len() - start) as u64, unsynced.bytes.len())
         };
         *self.file_size.write() = new_size;
+        let mut longest = self.longest.write();
+        *longest = (*longest).max(new_size - offset);
+        drop(longest);
 
         // Sync periodically based on sync_interval
         let mut writes = self.writes_since_sync.write();
@@ -563,12 +571,25 @@ impl RecordLog {
                     .and_then(|start| unsynced.bytes.get(start..))
                     .unwrap_or_default();
                 let mut reader = std::io::Cursor::new(kept);
-                let record = Self::read_record_inner(&mut reader, None)?;
+                let record = Self::read_record_inner(&mut reader, None, true)?;
                 return Ok((record, offset + reader.position()));
             }
         }
         file.seek(SeekFrom::Start(offset))?;
-        let record = Self::read_record(file)?;
+        // An open no longer reads every record, so this one's lengths may be damaged.
+        let limit = self.size().saturating_sub(offset).min(*self.longest.read());
+        let record = Self::read_record_bounded(file, limit).map_err(|mut error| {
+            match &mut error {
+                StoreError::ChecksumMismatch { offset: at, .. } => *at = Some(offset),
+                StoreError::InvalidFormat(text) => *text = format!("record at offset {offset} of records.log: {text}"),
+                // A damaged length can also run into the end of the log.
+                StoreError::Io(io) if io.kind() == ErrorKind::UnexpectedEof => {
+                    *io = std::io::Error::new(io.kind(), format!("record at offset {offset} of records.log: {io}"));
+                }
+                _ => {}
+            }
+            error
+        })?;
         Ok((record, file.stream_position()?))
     }
 
@@ -586,7 +607,7 @@ impl RecordLog {
             };
             while reader.read < synced {
                 let offset = reader.read;
-                let record = Self::read_record_inner(&mut reader, Some(synced - offset))?;
+                let record = Self::read_record_inner(&mut reader, Some(synced - offset), true)?;
                 visit(offset, record)?;
             }
             if reader.read != synced {
@@ -699,29 +720,22 @@ impl RecordLog {
         debug_assert_eq!(bytes.len() - start, Self::encoded_len(record));
     }
 
-    /// Read a record from the file at current position.
-    ///
-    /// Hot path: trusts the framed length fields. Only call this on offsets
-    /// known to be valid record boundaries.
-    fn read_record(file: &mut File) -> Result<Record> {
-        Self::read_record_inner(file, None)
-    }
-
-    /// Like [`Self::read_record`] but rejects any framed length field that
-    /// exceeds `remaining` (bytes from the record start to EOF) *before*
-    /// allocating. Used on the recovery paths ([`Self::scan_log`],
-    /// [`Self::has_valid_record_after`]) where the length fields come from
-    /// possibly-torn or garbage bytes: a corrupt `payload_len` of `0xFFFFFFFF`
-    /// would otherwise request a 4 GiB allocation and OOM-kill the process
-    /// mid-recovery (fatal inside a memory-cgroup'd container).
+    /// Read one record at the current file position, rejecting any framed
+    /// length field that exceeds `remaining` bytes. For reads of bytes that
+    /// may be damaged: a corrupt length field would otherwise request a
+    /// 4 GiB allocation and OOM-kill the process (fatal inside a
+    /// memory-cgroup'd container).
     fn read_record_bounded(file: &mut File, remaining: u64) -> Result<Record> {
-        Self::read_record_inner(file, Some(remaining))
+        Self::read_record_inner(file, Some(remaining), true)
     }
 
     /// Shared record decoder. When `bound` is `Some(remaining)`, any length
     /// field larger than `remaining` is rejected as `InvalidFormat` before
     /// allocation.
-    fn read_record_inner<R: Read>(file: &mut R, bound: Option<u64>) -> Result<Record> {
+    ///
+    /// Without `keep_payload` the payload is checked and left out, so a scan
+    /// allocates nothing for it, however large it is.
+    fn read_record_inner<R: Read>(file: &mut R, bound: Option<u64>, keep_payload: bool) -> Result<Record> {
         #[cfg(test)]
         RECORD_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
 
@@ -804,8 +818,22 @@ impl RecordLog {
                 )));
             }
         }
-        let mut payload = vec![0u8; payload_len];
-        file.read_exact(&mut payload)?;
+        let mut payload = Vec::new();
+        let mut hasher = crc32fast::Hasher::new();
+        if keep_payload {
+            payload = vec![0u8; payload_len];
+            file.read_exact(&mut payload)?;
+            hasher.update(&payload);
+        } else {
+            let mut chunk = [0u8; 16 * 1024];
+            let mut left = payload_len;
+            while left > 0 {
+                let part = &mut chunk[..left.min(16 * 1024)];
+                file.read_exact(part)?;
+                hasher.update(part);
+                left -= part.len();
+            }
+        }
 
         // Caused by
         let mut caused_by_count_bytes = [0u8; 2];
@@ -833,12 +861,13 @@ impl RecordLog {
         let mut checksum_bytes = [0u8; 4];
         file.read_exact(&mut checksum_bytes)?;
         let stored_checksum = u32::from_le_bytes(checksum_bytes);
-        let computed_checksum = crc32fast::hash(&payload);
+        let computed_checksum = hasher.finalize();
 
         if stored_checksum != computed_checksum {
             return Err(StoreError::ChecksumMismatch {
                 expected: stored_checksum,
                 got: computed_checksum,
+                offset: None,
             });
         }
 
@@ -855,7 +884,7 @@ impl RecordLog {
         })
     }
 
-    /// Validate the log from the beginning, returning a [`ScanResult`].
+    /// Validate the log from where `index` ends, adding its records to it.
     ///
     /// Every record is fully parsed (framing + payload checksum) with the
     /// length-bounded reader so a torn length field can't trigger a huge
@@ -867,31 +896,22 @@ impl RecordLog {
     ///   mid-log corruption — unrecoverable without data loss — and an error
     ///   is returned;
     /// - otherwise the invalid bytes are a torn tail record (crash during the
-    ///   last append) and the result is returned with `valid_len < file_size`,
-    ///   so the caller can truncate.
-    fn scan_log(file: &mut File, path: &Path, file_size: u64) -> Result<ScanResult> {
-        let mut max_id = 0u64;
-        let mut valid_len = 0u64;
-        let mut valid_records = 0u64;
-        let mut branch_max_seq: HashMap<BranchId, Sequence> = HashMap::new();
+    ///   last append) and the index ends before `file_size`, so the caller
+    ///   can truncate.
+    fn scan_log(file: &mut File, path: &Path, file_size: u64, index: &RecordIndex) -> Result<()> {
+        let mut valid_len = index.log_end();
 
-        file.seek(SeekFrom::Start(0))?;
+        file.seek(SeekFrom::Start(valid_len))?;
         let mut reader = Counted {
             inner: BufReader::with_capacity(SCAN_BUFFER_BYTES, &mut *file),
-            read: 0,
+            read: valid_len,
         };
         while valid_len < file_size {
             let remaining = file_size - valid_len;
-            match Self::read_record_inner(&mut reader, Some(remaining)) {
+            match Self::read_record_inner(&mut reader, Some(remaining), false) {
                 Ok(record) => {
-                    max_id = max_id.max(record.id.0);
-                    let entry = branch_max_seq
-                        .entry(record.branch)
-                        .or_insert(Sequence(0));
-                    if record.sequence.0 > entry.0 {
-                        *entry = record.sequence;
-                    }
-                    valid_records += 1;
+                    index.add_record(&record, valid_len, reader.read);
+                    index.save(RecordIndex::BLOCK_LOG_BYTES);
                     valid_len = reader.read;
                 }
                 Err(e) => {
@@ -908,7 +928,7 @@ impl RecordLog {
                         return Err(e);
                     }
 
-                    if Self::has_valid_record_after(file, valid_len, file_size, max_id)? {
+                    if Self::has_valid_record_after(file, valid_len, file_size, index.max_id())? {
                         return Err(StoreError::Corruption(format!(
                             "corrupt record at offset {} with valid records after it; \
                              refusing to open (mid-log corruption is not auto-recoverable): {}",
@@ -928,12 +948,7 @@ impl RecordLog {
             }
         }
 
-        Ok(ScanResult {
-            max_id,
-            valid_len,
-            valid_records,
-            branch_max_seq,
-        })
+        Ok(())
     }
 
     /// Check whether any fully valid record starts strictly after `bad_offset`.
@@ -1552,6 +1567,33 @@ mod tests {
             "{:?}",
             results[2]
         );
+    }
+
+    // Without the limit, the read takes in what follows, up to 4 GiB.
+    #[test]
+    fn a_read_refuses_a_payload_longer_than_the_longest_record() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("log.bin");
+        let log = RecordLog::open(&path).unwrap();
+        for i in 1..=3 {
+            log.append(RecordInput::raw("test", vec![7; 1000]), BranchId(1), Sequence(i)).unwrap();
+        }
+        log.sync().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(payload_offset(4) - 4)).unwrap();
+        file.write_all(&1100u32.to_le_bytes()).unwrap();
+
+        let error = log.read_at(0).unwrap_err().to_string();
+        assert!(error.contains("record at offset 0 of records.log: record payload length 1100"), "{error}");
+        assert_eq!(log.read_many_at(&[0]).unwrap_err().to_string(), error);
+
+        // The last record's, within the limit but past the end of the log.
+        let last = log.size() / 3 * 2;
+        file.seek(SeekFrom::Start(last + payload_offset(4) - 4)).unwrap();
+        file.write_all(&1010u32.to_le_bytes()).unwrap();
+        let error = log.read_at(last).unwrap_err();
+        assert!(matches!(&error, StoreError::Io(io) if io.kind() == ErrorKind::UnexpectedEof), "{error:?}");
+        assert!(error.to_string().contains(&format!("record at offset {last} of records.log")), "{error}");
     }
 
     /// Byte offset of the payload within a record, given its type-string length.

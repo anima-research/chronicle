@@ -64,8 +64,9 @@ pub enum StoreError {
     #[error("Invalid store format: {0}")]
     InvalidFormat(String),
 
-    #[error("Checksum mismatch: expected {expected}, got {got}")]
-    ChecksumMismatch { expected: u32, got: u32 },
+    /// `offset` is where the record starts in `records.log`, for a read of one.
+    #[error("Checksum mismatch{}: expected {expected}, got {got}", record_at(.offset))]
+    ChecksumMismatch { expected: u32, got: u32, offset: Option<u64> },
 
     #[error("Hash mismatch: expected {expected}, got {got}")]
     HashMismatch { expected: Hash, got: Hash },
@@ -78,6 +79,10 @@ pub enum StoreError {
 
     #[error("Subscription was dropped")]
     SubscriptionDropped,
+}
+
+fn record_at(offset: &Option<u64>) -> String {
+    offset.map_or(String::new(), |offset| format!(" in the record at offset {offset} of records.log"))
 }
 
 impl From<serde_json::Error> for StoreError {
@@ -311,6 +316,7 @@ mod tests {
                 StoreError::ChecksumMismatch {
                     expected: 1,
                     got: 2,
+                    offset: None,
                 },
                 "ChecksumMismatch",
             ),
