@@ -6,7 +6,7 @@
 
 use super::cache::{SharedCache, StateBytes, StateItems};
 use super::tracked::Tracked;
-use super::{FieldIndexKind, FieldIndexManager};
+use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
@@ -387,14 +387,12 @@ pub struct StateManager {
     /// Reference to record log for disk-based chain traversal.
     log: Option<Arc<RecordLog>>,
 
-    /// Secondary indexes on JSON fields of state-slot items, incrementally
-    /// maintained from every operation this manager records. Persisted to
-    /// its own file (`state-indexes.bin`) alongside `state.bin` — see
-    /// `save`/`load_from_file`.
-    field_indexes: Tracked<FieldIndexManager>,
+    /// The fields each branch may search, saved in their own file
+    /// (`state-indexes.bin`) when a registration changes. A search reads the
+    /// values it needs (see `field_index`), and no write touches this.
+    field_indexes: Tracked<FieldIndexes>,
 
-    /// Path to the persisted field-index file, derived once at construction
-    /// as a sibling of `path` (`state.bin` -> `state-indexes.bin`).
+    /// `state-indexes.bin`, beside `path`.
     field_index_path: PathBuf,
 
     /// Branches that were deleted since the last `purge_retired_branches`.
@@ -446,14 +444,6 @@ pub struct StateManager {
     test_hooks: parking_lot::Mutex<HashMap<&'static str, Box<dyn FnOnce(&StateManager) + Send>>>,
 }
 
-/// Derive the field-index file path as a sibling of the state-index path.
-fn field_index_path_for(state_index_path: &Path) -> PathBuf {
-    match state_index_path.parent() {
-        Some(parent) => parent.join("state-indexes.bin"),
-        None => PathBuf::from("state-indexes.bin"),
-    }
-}
-
 impl StateManager {
     /// Create a new state manager.
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
@@ -464,18 +454,17 @@ impl StateManager {
     pub fn with_cache_size(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let cache_size = NonZeroUsize::new(cache_size.max(1)).unwrap();
-        let field_index_path = field_index_path_for(&path);
 
         Ok(Self {
-            path,
+            path: path.clone(),
             checkpoint: Checkpoint::default(),
             index: Tracked::new(StateIndex::default()),
             cache: RwLock::new(SharedCache::new(cache_size)),
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
-            field_indexes: Tracked::new(FieldIndexManager::new()),
-            field_index_path,
+            field_indexes: Tracked::new(FieldIndexes::default()),
+            field_index_path: path.with_file_name("state-indexes.bin"),
             retired_branches: parking_lot::Mutex::new(Vec::new()),
             counts: Tracked::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
@@ -499,7 +488,6 @@ impl StateManager {
     pub fn load_with_cache_size(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let cache_size = NonZeroUsize::new(cache_size.max(1)).unwrap();
-        let field_index_path = field_index_path_for(&path);
 
         let manager = Self {
             path: path.clone(),
@@ -509,8 +497,8 @@ impl StateManager {
             items_cache: RwLock::new(SharedCache::new(cache_size)),
             tree_cache: RwLock::new(SharedCache::new(cache_size)),
             log: None,
-            field_indexes: Tracked::new(FieldIndexManager::new()),
-            field_index_path,
+            field_indexes: Tracked::new(FieldIndexes::default()),
+            field_index_path: path.with_file_name("state-indexes.bin"),
             retired_branches: parking_lot::Mutex::new(Vec::new()),
             counts: Tracked::new(HashMap::new()),
             reconstructions: AtomicU64::new(0),
@@ -852,125 +840,6 @@ impl StateManager {
         // keeps the decoded tree current.
         if let Some(prev) = preserved_from {
             self.tree_cache.write().rekey(&cache_key, prev, offset);
-        }
-
-        // Incrementally maintain the field indexes registered for this state
-        // ON THIS BRANCH. Gated on `has_indexes_on` so a slot with nothing
-        // registered on the branch being written pays no parse cost at all
-        // on the hot append path — including when other branches do index it.
-        //
-        // Parse failures poison (drop) every field index this branch holds
-        // for this state_id rather than being silently skipped: skipping
-        // would leave `by_ordinal` one short forever, permanently
-        // misaligning every later ordinal against the real slot content with
-        // no signal to the caller. A poisoned index is simply gone —
-        // `register_field_index` rebuilds it from scratch — which is far
-        // safer than confidently returning wrong ordinals. Indexes other
-        // branches hold for the same state_id are never touched by this
-        // write; see `FieldIndexManager`'s "Branch scoping" docs.
-        if self.field_indexes.read().has_indexes_on(state_id, branch_id) {
-            match operation {
-                StateOperation::Append(item) => {
-                    match serde_json::from_slice::<serde_json::Value>(item) {
-                        Ok(value) => self
-                            .field_indexes
-                            .write()
-                            .on_append(state_id, branch_id, offset, &value),
-                        Err(_) => self.field_indexes.write().poison_state_on(state_id, branch_id),
-                    }
-                }
-                StateOperation::AppendMany(items) => {
-                    // Each item at its own ordinal, in order, as its own
-                    // Append would be. Every item is parsed before any is
-                    // indexed: one that doesn't parse poisons the indexes,
-                    // as it would on its own.
-                    let values: std::result::Result<Vec<serde_json::Value>, _> = items
-                        .iter()
-                        .map(|item| serde_json::from_slice::<serde_json::Value>(item))
-                        .collect();
-                    let mut field_indexes = self.field_indexes.write();
-                    match values {
-                        Ok(values) => {
-                            for value in &values {
-                                field_indexes.on_append(state_id, branch_id, offset, value);
-                            }
-                        }
-                        Err(_) => field_indexes.poison_state_on(state_id, branch_id),
-                    }
-                }
-                StateOperation::DeltaSnapshot(_) => {
-                    // A DeltaSnapshot consolidates Append operations ALREADY
-                    // recorded (and already indexed via their own Append
-                    // hooks above) into one record — it introduces no new
-                    // items and changes no existing ordinal. Exactly
-                    // mirrors `head.item_count` a few lines up in this same
-                    // function, which is deliberately left untouched by
-                    // DeltaSnapshot for the same reason. Treating this as a
-                    // fresh batch of appends (the bug this comment replaces)
-                    // double-indexed every item covered by the delta.
-                    //
-                    // It DOES move the chain's head record, though — advance
-                    // the index's tracked head_offset to match (content
-                    // unchanged), or a later `prune_stale` (on the next
-                    // load) would wrongly discard an otherwise still-correct
-                    // index purely because a DeltaSnapshot happened since it
-                    // was last touched.
-                    self.field_indexes
-                        .write()
-                        .touch_head_offset(state_id, branch_id, offset);
-                }
-                StateOperation::Edit { index, new_value } => {
-                    match serde_json::from_slice::<serde_json::Value>(new_value) {
-                        Ok(value) => self.field_indexes.write().on_edit(
-                            state_id,
-                            branch_id,
-                            offset,
-                            *index as u32,
-                            &value,
-                        ),
-                        Err(_) => self.field_indexes.write().poison_state_on(state_id, branch_id),
-                    }
-                }
-                StateOperation::Redact { start, end } => {
-                    self.field_indexes.write().on_redact(
-                        state_id,
-                        branch_id,
-                        offset,
-                        *start,
-                        *end,
-                    );
-                }
-                StateOperation::Set(data)
-                | StateOperation::Snapshot(data)
-                | StateOperation::Delta { new_value: data, .. } => {
-                    // `Delta` (the Delta-strategy whole-state replace — NOT
-                    // `DeltaSnapshot`, handled above) replaces the entire
-                    // materialized value exactly like `Set`/`Snapshot` does
-                    // (see `apply_operation`'s `Delta` arm: `Ok(new_value)`,
-                    // same as `Set`). Left unhandled, a registered index
-                    // would keep confidently answering queries against the
-                    // value BEFORE the Delta — stale-but-confident, worse
-                    // than an honest `None`. Same full-rebuild path as
-                    // Set/Snapshot; same poison-on-parse-failure fallback.
-                    match serde_json::from_slice::<Vec<serde_json::Value>>(data) {
-                        Ok(items) => self.field_indexes.write().on_full_replace(
-                            state_id,
-                            branch_id,
-                            offset,
-                            items.iter(),
-                        ),
-                        Err(_) => self.field_indexes.write().poison_state_on(state_id, branch_id),
-                    }
-                }
-                // Tree ops (path->entry maps) and Struct Field ops are not
-                // ordinal arrays — field indexing (built on `by_ordinal`)
-                // doesn't apply to them.
-                StateOperation::TreeSet { .. }
-                | StateOperation::TreeRemove { .. }
-                | StateOperation::TreeBatch { .. }
-                | StateOperation::TreeDeltaSnapshot(_)
-                | StateOperation::Field { .. } => {}
-            }
         }
 
         Ok(())
@@ -1908,31 +1777,10 @@ impl StateManager {
         }
     }
 
-    /// Register (or refresh) a secondary index on a JSON field of every item
-    /// currently in `state_id` (materialized on `branch_id`), extracted via
-    /// the JSON-pointer `field_path`. Idempotent: a no-op if an index for
-    /// this `(state_id, field_path)` is already registered on `branch_id`,
-    /// fresh (the slot's current `head_offset`), and of the same `kind` —
-    /// see `FieldIndexManager::register`. Each branch holds its own index:
-    /// registering here neither replaces nor disturbs one another branch
-    /// holds for the same field (see `FieldIndexManager`'s module docs).
-    ///
-    /// When another branch already holds this index at the very `head_offset`
-    /// this branch's slot is at — a branch that has not written to a slot it
-    /// inherited, registering what its parent registered — that index is
-    /// copied instead of rebuilt: no materialization, no JSON decode.
-    ///
-    /// The freshness check runs BEFORE this materializes/parses the slot's
-    /// JSON — `head_offset` alone (already cheap: an index lookup, not a
-    /// chain walk) is enough to answer "already fresh", so the common
-    /// already-registered case (callers, e.g. context-manager's
-    /// `MessageStore`, that call this unconditionally on every boot) never
-    /// pays for decoding a large slot just to throw the result away. Only a
-    /// genuine rebuild reaches `get_state`/`serde_json::from_slice` below.
-    ///
-    /// Callers must hold `Store::write_lock` across this call (as every
-    /// other state-mutating path already does) so it can't race a
-    /// concurrent `record_update` and double-count the in-flight item.
+    /// Let `branch_id` search a JSON field of `state_id`'s items, named by the
+    /// JSON pointer `field_path`. This reads nothing: the first search does.
+    /// Registering a field again as the same `kind` changes nothing. Each
+    /// branch registers its own fields.
     pub fn register_field_index(
         &self,
         branch_id: BranchId,
@@ -1940,63 +1788,62 @@ impl StateManager {
         field_path: &str,
         kind: FieldIndexKind,
     ) -> Result<()> {
-        let head_offset = self.get_head(branch_id, state_id).map(|h| h.head_offset);
-
-        if self
-            .field_indexes
-            .read()
-            .is_fresh(state_id, field_path, kind, branch_id, head_offset)
-        {
-            return Ok(());
+        if !field_path.is_empty() && !field_path.starts_with('/') {
+            return Err(StoreError::InvalidOperation(format!(
+                "field index path '{field_path}' is not a valid JSON pointer (must be empty or \
+                 start with '/')"
+            )));
         }
-
-        if self.field_indexes.write().register_from_sibling(
-            state_id,
-            field_path,
-            kind,
-            branch_id,
-            head_offset,
-        )? {
-            return Ok(());
+        // Every write guard makes the next sync save the registrations.
+        let held = self.field_indexes.read().get(branch_id, state_id, field_path);
+        if held.is_none_or(|index| index.kind != kind) {
+            self.field_indexes
+                .write()
+                .insert(branch_id, state_id.to_string(), field_path.to_string(), kind);
         }
-
-        // Decode from the per-item cache when it is current (no log walk,
-        // no second copy of the slot); otherwise materialize.
-        let cached_items = head_offset.and_then(|offset| {
-            let cache_key = format!("{}:{}", branch_id.0, state_id);
-            self.items_cache.write().get(&cache_key, offset)
-        });
-        let items: Vec<serde_json::Value> = match cached_items {
-            Some(cached) => cached
-                .iter()
-                .map(serde_json::from_slice)
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|e| StoreError::Deserialization(e.to_string()))?,
-            None => match self.get_state_shared(branch_id, state_id)? {
-                Some(state) if !state.data.is_empty() => serde_json::from_slice(&state.data)
-                    .map_err(|e| StoreError::Deserialization(e.to_string()))?,
-                _ => Vec::new(),
-            },
-        };
-
-        self.field_indexes.write().register(
-            state_id,
-            field_path,
-            kind,
-            branch_id,
-            head_offset,
-            items.iter(),
-        )
+        Ok(())
     }
 
-    /// Query ordinals of a registered `Number` field index within
-    /// `[gte, lte]` (either bound optional), scoped to `branch_id`. Returns
-    /// `None` if no such index is currently registered FOR `branch_id`
-    /// (never registered there, wrong kind, or poisoned by a parse failure;
-    /// an index another branch holds is never served — a pure read after
-    /// `switch_branch` with no intervening write must never see another
-    /// branch's ordinals) — distinct from `Some(vec![])`, an
-    /// index that exists, matches this branch, and has no matches.
+    /// The values a registered field has in the state's current value, chunk
+    /// by chunk. `None` where the branch hasn't registered the field as this
+    /// `kind`, or the state's value isn't a list. An error is the log's.
+    fn field_values(
+        &self,
+        branch_id: BranchId,
+        state_id: &str,
+        field_path: &str,
+        kind: FieldIndexKind,
+    ) -> Result<Option<ChunkValues>> {
+        let index = self.field_indexes.read().get(branch_id, state_id, field_path);
+        let Some(index) = index.filter(|index| index.kind == kind) else {
+            return Ok(None);
+        };
+        let head = || self.get_head(branch_id, state_id).map(|head| head.head_offset);
+        let mut found = index.found.lock();
+        let at = head();
+        if found.0 != at {
+            let values = match self.get_state_items(branch_id, state_id) {
+                Ok(items) => items.unwrap_or_default().field_values(field_path, kind),
+                // The value isn't a list, or an item of it isn't JSON.
+                Err(StoreError::Deserialization(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            // A write that moved the head since it was read above leaves these
+            // a newer head's values, as in `lookup_state_items`.
+            if head() != at {
+                return Ok(Some(values));
+            }
+            *found = (at, values);
+        }
+        Ok(Some(Arc::clone(&found.1)))
+    }
+
+    /// Ordinals of the items whose registered `Number` field is within
+    /// `[gte, lte]` (either bound optional), in ascending value order and then
+    /// ordinal order, or the exact opposite if `reverse`. `None` if
+    /// `branch_id` hasn't registered the field as a `Number`, or the state's
+    /// value isn't a list. Another branch's registration doesn't count. A NaN
+    /// bound is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn query_field_index_range(
         &self,
@@ -2008,16 +1855,18 @@ impl StateManager {
         limit: Option<usize>,
         offset: Option<usize>,
         reverse: bool,
-    ) -> Option<Vec<u32>> {
-        self.field_indexes
-            .read()
-            .query_range(state_id, field_path, branch_id, gte, lte, limit, offset, reverse)
+    ) -> Result<Option<Vec<u32>>> {
+        if [gte, lte].into_iter().flatten().any(f64::is_nan) {
+            return Err(StoreError::InvalidOperation(format!(
+                "a bound of a range of '{field_path}' in state '{state_id}' is NaN"
+            )));
+        }
+        let values = self.field_values(branch_id, state_id, field_path, FieldIndexKind::Number)?;
+        Ok(values.map(|values| field_index::page(field_index::in_range(&values, gte, lte, reverse), offset, limit)))
     }
 
-    /// Query ordinals of a registered `String` field index equal to `value`,
-    /// scoped to `branch_id`. Returns `None` if no such index is currently
-    /// registered for `branch_id` — see `query_field_index_range`'s doc for
-    /// the `None` vs `Some(vec![])` distinction and the branch check.
+    /// Ordinals of the items whose registered `String` field equals `value`,
+    /// ascending. `None` as for `query_field_index_range`.
     pub fn query_field_index_eq(
         &self,
         branch_id: BranchId,
@@ -2026,22 +1875,21 @@ impl StateManager {
         value: &str,
         limit: Option<usize>,
         offset: Option<usize>,
-    ) -> Option<Vec<u32>> {
-        self.field_indexes
-            .read()
-            .query_eq(state_id, field_path, branch_id, value, limit, offset)
+    ) -> Result<Option<Vec<u32>>> {
+        let values = self.field_values(branch_id, state_id, field_path, FieldIndexKind::String)?;
+        Ok(values.map(|values| field_index::page(field_index::equal_to(&values, value), offset, limit)))
     }
 
-    /// Distinct values and ordinal counts for a registered `String` field
-    /// index, scoped to `branch_id`. Returns `None` if no such index is
-    /// currently registered for `branch_id`.
+    /// The distinct values of a registered `String` field, sorted, each with
+    /// how many items hold it. `None` as for `query_field_index_range`.
     pub fn field_index_value_counts(
         &self,
         branch_id: BranchId,
         state_id: &str,
         field_path: &str,
-    ) -> Option<Vec<(String, u32)>> {
-        self.field_indexes.read().value_counts(state_id, field_path, branch_id)
+    ) -> Result<Option<Vec<(String, u32)>>> {
+        let values = self.field_values(branch_id, state_id, field_path, FieldIndexKind::String)?;
+        Ok(values.map(|values| field_index::value_counts(&values)))
     }
 
     /// Get all registered state IDs.
@@ -2054,7 +1902,9 @@ impl StateManager {
         self.index.read().strategies.len()
     }
 
-    /// Clear the cache (useful for testing or memory pressure).
+    /// Clear the cached state values (useful for testing or memory
+    /// pressure). The field values that searches found are kept: one set per
+    /// registered field, for the head last searched.
     pub fn clear_cache(&self) {
         self.cache.write().clear();
         self.items_cache.write().clear();
@@ -2083,30 +1933,26 @@ impl StateManager {
     /// undone after its checkpoint began to save the branch list, so that
     /// `purge_retired_branches` releases what is held for it.
     ///
-    /// Its field indexes (derived data) are set aside at once, so the next
-    /// `save` writes a `state-indexes.bin` without them. Its chain heads
-    /// stay. `state.bin` and `branches.bin` are separate files written one
-    /// after the other; if the heads left `state.bin` first, a crash between
-    /// the two writes would bring the branch back (still listed in
-    /// `branches.bin`) with every state empty. Keeping them until the
+    /// Its chain heads stay. `state.bin` and `branches.bin` are separate files
+    /// written one after the other; if the heads left `state.bin` first, a
+    /// crash between the two writes would bring the branch back (still listed
+    /// in `branches.bin`) with every state empty. Keeping them until the
     /// deletion itself is durable means a crash can only bring the branch
     /// back whole, or leave unreferenced heads behind — never a branch
     /// stripped of its state.
     pub fn retire_branch(&self, branch_id: BranchId) {
-        self.field_indexes.write().set_aside_branch(branch_id);
         self.retired_branches.lock().push(branch_id);
     }
 
     pub(crate) fn unretire_branch(&self, branch_id: BranchId) {
         self.retired_branches.lock().retain(|id| *id != branch_id);
-        self.field_indexes.write().restore_branch(branch_id);
     }
 
     /// Release what is held for every branch retired so far: its cache
     /// entries (values other branches still reference stay alive for them),
-    /// its field indexes, its counts and its chain heads. Call only once the
-    /// deletion of those branches has been durably saved. Returns the number
-    /// of heads removed. The next `save` writes a `state.bin` without them.
+    /// its registered fields, its counts and its chain heads. Call only once
+    /// the deletion of those branches has been durably saved. Returns the
+    /// number of heads removed. The next `save` writes files without them.
     pub fn purge_retired_branches(&self) -> usize {
         let retired: Vec<BranchId> = std::mem::take(&mut *self.retired_branches.lock());
         self.release_branches(retired)
@@ -2125,7 +1971,7 @@ impl StateManager {
             self.cache.write().pop_prefix(&prefix);
             self.items_cache.write().pop_prefix(&prefix);
             self.tree_cache.write().pop_prefix(&prefix);
-            self.field_indexes.write().drop_branch(*branch_id);
+            self.field_indexes.write().remove_branch(*branch_id);
         }
         let mut index = self.index.write();
         // A batch counts outside the store's write lock (see
@@ -2244,9 +2090,9 @@ impl StateManager {
         let counts = self.counts.read();
         // What both guards show, counted in write guards: a value this
         // checkpoint already saved isn't encoded and hashed again. A store
-        // syncs after every batch, and most syncs change neither (a record
-        // append, or a field index that moved alone), so this skips the
-        // bulk of the work of a sync on a store with many states.
+        // syncs after every batch, and a sync after a record append alone
+        // changes neither, so this skips the bulk of the work of that sync on
+        // a store with many states.
         let version = (u128::from(self.index.generation()) << 64) | u128::from(self.counts.generation());
         if !self.checkpoint.holds_version(&self.path, version) {
             self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
@@ -2255,38 +2101,22 @@ impl StateManager {
         drop(counts);
         drop(index);
 
-        // Field indexes live in their own file (`state-indexes.bin`), kept
-        // separate from `state.bin`'s format on purpose: `state.bin` missing
-        // or version-mismatched is a hard-fail (chain-head offsets are load-
-        // bearing), while a missing/stale field-index file is recoverable
-        // (derived data — `load` returns `None` for it, never an error).
-        //
-        // Written AFTER `state.bin` is already saved above, and its
-        // own failure is deliberately swallowed (logged, not propagated):
-        // `state.bin` is the real durable data this function exists to
-        // protect, and a disk-full/permission failure writing the derived
-        // index must not make `Store::sync()` report failure for data that
-        // in fact saved fine — callers reading `sync()`'s `Result` as "did
-        // my durable data make it to disk" would otherwise get a false
-        // negative. The next successful `save()` (or a fresh
-        // `register_field_index`) recovers it; nothing is lost except the
-        // index itself, which is always rebuildable.
+        // The registered fields hold no data of the store's: one that is lost
+        // is registered again. So failing to save them doesn't fail the save
+        // of `state.bin`, and `load_from_file` takes a file that doesn't read
+        // for none.
         let field_indexes = self.field_indexes.read();
-        let field_version = u128::from(self.field_indexes.generation());
-        match field_indexes.save_versioned(&self.field_index_path, field_version) {
+        let version = u128::from(self.field_indexes.generation());
+        match field_indexes.save_versioned(&self.field_index_path, version) {
             Ok(true) => {
                 self.checkpoint_encodes.fetch_add(1, Ordering::Relaxed);
             }
             Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %self.field_index_path.display(),
-                    "failed to persist state field indexes; state.bin (the durable data) synced \
-                     successfully regardless — the field index will be stale until the next \
-                     successful save or a fresh register_field_index call"
-                );
-            }
+            Err(error) => tracing::warn!(
+                %error,
+                path = %self.field_index_path.display(),
+                "failed to save which fields are indexed; state.bin was saved"
+            ),
         }
 
         Ok(())
@@ -2399,35 +2229,7 @@ impl StateManager {
 
         *self.index.write() = index;
 
-        // Field indexes: missing/unparseable/version-mismatched is NOT
-        // fatal (unlike the state index above) — `FieldIndexManager::load`
-        // already returns `None` for all of those cases, and an absent
-        // field-index file (e.g. a store written before this feature
-        // existed) just starts with nothing registered.
-        //
-        // A file that DOES parse can still be stale: `save()` writes
-        // `state.bin` first and deliberately swallows a later field-index
-        // save failure, so a crash in that window — or a structurally valid
-        // but older `state-indexes.bin` restored from a backup — parses
-        // fine while no longer matching the chain `self.index` above was
-        // just reconstructed from. `load()` alone can't catch that (it has
-        // no view of the real chain); `prune_stale` closes the gap here,
-        // dropping any index whose stored head_offset doesn't match what
-        // the just-loaded `StateIndex` reports right now for that
-        // `(state_id, branch_id)` — the promise that "a stale index starts
-        // empty" only holds if this runs before the loaded manager is
-        // trusted.
-        if let Some(mut field_indexes) = FieldIndexManager::load(&self.field_index_path)? {
-            let current_index = self.index.read();
-            field_indexes.prune_stale(|state_id, branch_id| {
-                current_index
-                    .heads
-                    .get(branch_id, state_id)
-                    .map(|h| h.head_offset)
-            });
-            drop(current_index);
-            *self.field_indexes.write() = field_indexes;
-        }
+        *self.field_indexes.write() = FieldIndexes::load(&self.field_index_path).unwrap_or_default();
 
         let index = self.index.read();
         let mut counts = self.counts.write();

@@ -105,7 +105,7 @@ fn observe(store: &Store) -> Value {
         "states": states,
         "head": store.current_branch().head.0,
         "records": store.stats().unwrap().record_count,
-        "field_matches": store.query_state_index_range("items", "/n", Some(5.0), None, None, None, false),
+        "field_matches": store.query_state_index_range("items", "/n", Some(5.0), None, None, None, false).unwrap(),
     })
 }
 

@@ -19,7 +19,9 @@
 //! new value from the cached one by copying a few pointers, and the two
 //! versions keep sharing every item and every untouched chunk.
 
+use super::field_index::{ChunkValues, FieldIndexKind, FieldValues};
 use lru::LruCache;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock, Weak};
@@ -188,7 +190,39 @@ pub(super) struct StateBytes {
 /// copies at most one chunk of pointers per touched position plus one pointer
 /// per chunk, so this bounds the per-write cost (about 16 KiB) while keeping
 /// the chunk list short (one pointer per 1024 items).
-const CHUNK: usize = 1024;
+pub(super) const CHUNK: usize = 1024;
+
+#[derive(Debug, Default)]
+struct Chunk {
+    items: Vec<Arc<[u8]>>,
+    /// The values searches read from these items, by field. They go when the
+    /// items change, and a copy of the chunk, made to be changed, has none.
+    fields: Mutex<Vec<(String, FieldIndexKind, Arc<FieldValues>)>>,
+}
+
+impl Clone for Chunk {
+    fn clone(&self) -> Self {
+        Chunk { items: self.items.clone(), fields: Mutex::default() }
+    }
+}
+
+impl Chunk {
+    fn items_mut(self: &mut Arc<Self>) -> &mut Vec<Arc<[u8]>> {
+        let chunk = Arc::make_mut(self);
+        chunk.fields.get_mut().clear();
+        &mut chunk.items
+    }
+
+    fn field_values(&self, pointer: &str, kind: FieldIndexKind) -> Arc<FieldValues> {
+        let mut fields = self.fields.lock();
+        if let Some((_, _, values)) = fields.iter().find(|(p, k, _)| p == pointer && *k == kind) {
+            return Arc::clone(values);
+        }
+        let values = Arc::new(FieldValues::read(&self.items, pointer, kind));
+        fields.push((pointer.to_string(), kind, Arc::clone(&values)));
+        values
+    }
+}
 
 /// The items of an array-shaped (AppendLog) state, each as its raw JSON
 /// bytes.
@@ -204,7 +238,7 @@ const CHUNK: usize = 1024;
 pub struct StateItems {
     /// Every chunk but the last holds exactly `CHUNK` items; the last holds
     /// `1..=CHUNK`. No empty chunks.
-    chunks: Vec<Arc<Vec<Arc<[u8]>>>>,
+    chunks: Vec<Arc<Chunk>>,
     len: usize,
     /// See [`StateBytes::canonical`].
     canonical: bool,
@@ -243,21 +277,27 @@ impl StateItems {
         if index >= self.len {
             return None;
         }
-        Some(&self.chunks[index / CHUNK][index % CHUNK])
+        Some(&self.chunks[index / CHUNK].items[index % CHUNK])
     }
 
     /// All items in order.
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> + '_ {
         self.chunks
             .iter()
-            .flat_map(|chunk| chunk.iter().map(|item| &**item))
+            .flat_map(|chunk| chunk.items.iter().map(|item| &**item))
     }
 
     /// The items in `start..end` (clamped to the length), in order.
     pub fn range(&self, start: usize, end: usize) -> impl Iterator<Item = &[u8]> + '_ {
         let end = end.min(self.len);
         let start = start.min(end);
-        (start..end).map(move |i| &*self.chunks[i / CHUNK][i % CHUNK])
+        (start..end).map(move |i| &*self.chunks[i / CHUNK].items[i % CHUNK])
+    }
+
+    /// A field's values in these items (see `field_index`), read from the
+    /// chunks that no search has read them from.
+    pub(super) fn field_values(&self, pointer: &str, kind: FieldIndexKind) -> ChunkValues {
+        self.chunks.iter().map(|chunk| chunk.field_values(pointer, kind)).collect()
     }
 
     pub(super) fn is_canonical(&self) -> bool {
@@ -291,8 +331,8 @@ impl StateItems {
         let mut chunks = Vec::with_capacity(self.chunks.len());
         for chunk in &self.chunks {
             let mut unchanged = true;
-            let mut items = Vec::with_capacity(chunk.len());
-            for item in chunk.iter() {
+            let mut items = Vec::with_capacity(chunk.items.len());
+            for item in &chunk.items {
                 let value: serde_json::Value = serde_json::from_slice(item).ok()?;
                 let bytes = serde_json::to_vec(&value).ok()?;
                 if bytes.as_slice() == &**item {
@@ -305,7 +345,7 @@ impl StateItems {
             chunks.push(if unchanged {
                 Arc::clone(chunk)
             } else {
-                Arc::new(items)
+                Arc::new(Chunk { items, fields: Mutex::default() })
             });
         }
         Some(StateItems {
@@ -317,16 +357,16 @@ impl StateItems {
     }
 
     fn pointers(&self, start: usize) -> impl Iterator<Item = &Arc<[u8]>> + '_ {
-        (start..self.len).map(move |i| &self.chunks[i / CHUNK][i % CHUNK])
+        (start..self.len).map(move |i| &self.chunks[i / CHUNK].items[i % CHUNK])
     }
 
     pub(super) fn push(&mut self, item: Arc<[u8]>) {
         match self.chunks.last_mut() {
-            Some(last) if last.len() < CHUNK => Arc::make_mut(last).push(item),
+            Some(last) if last.items.len() < CHUNK => last.items_mut().push(item),
             _ => {
-                let mut chunk = Vec::with_capacity(16);
-                chunk.push(item);
-                self.chunks.push(Arc::new(chunk));
+                let mut items = Vec::with_capacity(16);
+                items.push(item);
+                self.chunks.push(Arc::new(Chunk { items, fields: Mutex::default() }));
             }
         }
         self.len += 1;
@@ -337,7 +377,7 @@ impl StateItems {
         if index >= self.len {
             return false;
         }
-        Arc::make_mut(&mut self.chunks[index / CHUNK])[index % CHUNK] = item;
+        self.chunks[index / CHUNK].items_mut()[index % CHUNK] = item;
         true
     }
 
@@ -573,7 +613,7 @@ mod tests {
         for i in [1, 4] {
             assert!(!Arc::ptr_eq(&base.chunks[i], &child.chunks[i]));
         }
-        assert!(Arc::ptr_eq(&base.chunks[1][0], &child.chunks[1][0]));
+        assert!(Arc::ptr_eq(&base.chunks[1].items[0], &child.chunks[1].items[0]));
         assert_eq!(base.len() + 1, child.len());
         assert_eq!(&base[CHUNK + 5], format!("{}", CHUNK + 5).as_bytes());
         assert_eq!(&child[CHUNK + 5], b"888888");
@@ -584,6 +624,35 @@ mod tests {
         assert!(Arc::ptr_eq(&base.chunks[0], &redacted.chunks[0]));
         assert!(Arc::ptr_eq(&base.chunks[1], &redacted.chunks[1]));
         assert_eq!(redacted.len(), base.len() - 3);
+    }
+
+    #[test]
+    fn a_write_drops_the_field_values_of_the_chunks_it_changed() {
+        let values = |items: &StateItems| items.field_values("", FieldIndexKind::Number);
+        let mut items = StateItems::from_items(std::iter::empty(), true);
+        for i in 0..(CHUNK * 3 + 10) {
+            items.push(item(i));
+        }
+        let before = values(&items);
+        // The first write changes a chunk nothing else holds, the second one
+        // that the version before it still shares.
+        items.push(item(7));
+        let parent = items.clone();
+        items.set(CHUNK + 5, item(7));
+        let after = values(&items);
+        for (i, kept) in [true, false, true, false].into_iter().enumerate() {
+            assert_eq!(Arc::ptr_eq(&before[i], &after[i]), kept, "chunk {i}");
+        }
+        let sevens = |items: &StateItems| {
+            super::super::field_index::in_range(&values(items), Some(7.0), Some(7.0), false)
+        };
+        let last = CHUNK as u32 * 3 + 10;
+        assert_eq!(sevens(&items), [7, CHUNK as u32 + 5, last]);
+        assert_eq!(sevens(&parent), [7, last]);
+        items.remove_range(0, 8);
+        assert_eq!(sevens(&items), [CHUNK as u32 - 3, last - 8]);
+        // A field read as one kind isn't served as the other.
+        assert!(matches!(*items.field_values("", FieldIndexKind::String)[0], FieldValues::Strings(ref s) if s.is_empty()));
     }
 
     #[test]
@@ -609,7 +678,7 @@ mod tests {
         assert!(Arc::ptr_eq(&value.chunks[0], &first.chunks[0]));
         assert!(Arc::ptr_eq(&value.chunks[1], &first.chunks[1]));
         assert!(!Arc::ptr_eq(&value.chunks[2], &first.chunks[2]));
-        assert!(Arc::ptr_eq(&value.chunks[2][0], &first.chunks[2][0]));
+        assert!(Arc::ptr_eq(&value.chunks[2].items[0], &first.chunks[2].items[0]));
         assert_eq!(&first[CHUNK * 2 + 1], b"{\"b\":2,\"a\":1}");
         assert_eq!(&first[CHUNK * 2 + 3], b"100.0");
         // The original is untouched.

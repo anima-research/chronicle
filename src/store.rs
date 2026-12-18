@@ -1068,6 +1068,11 @@ impl Store {
         self.blobs.get(hash)
     }
 
+    /// The length of a blob's content, as [`BlobStorage::content_len`] reads it.
+    pub fn blob_len(&self, hash: &Hash) -> Result<Option<u64>> {
+        self.blobs.content_len(hash)
+    }
+
     /// Check if a blob exists.
     pub fn blob_exists(&self, hash: &Hash) -> bool {
         self.blobs.exists(hash)
@@ -2663,24 +2668,16 @@ impl Store {
 
     // --- State Field Indexes ---
 
-    /// Register (or refresh) a secondary index on a JSON field (by
-    /// JSON-pointer path) of every item in a state slot, on the current
-    /// branch. Idempotent — a no-op if the index is already registered and
-    /// fresh (same branch, same slot head) for the slot's current content.
-    /// See `StateManager::register_field_index`.
+    /// Let the current branch search a JSON field, named by a JSON pointer, of
+    /// every item in a list state. Registering reads nothing: the field's
+    /// first search reads the list. While the list stays in the state cache, a
+    /// later one reads only the parts of it that writes changed since.
+    /// Registering a field again as the same kind changes nothing, and as
+    /// another kind replaces it.
     ///
-    /// Takes `write_lock` for the whole call, like every other
-    /// state-mutating path (`update_state_with_builder` et al.) — without
-    /// it, a concurrent `record_update` from an in-flight write could land
-    /// between this call's materialization read and its registration,
-    /// either double-counting that item (materialized once, then indexed
-    /// again by the concurrent `on_append`) or vanishing from the index
-    /// entirely, depending on interleaving.
-    ///
-    /// Unlike state registration, this doesn't checkpoint before returning:
-    /// an index is derived from its state, so a crash before the next
-    /// checkpoint loses only the index. A query then returns `None`, which is
-    /// the cue to register it again.
+    /// Unlike state registration, this doesn't checkpoint before returning: a
+    /// crash before the next checkpoint loses only the registration. A query
+    /// then returns `None`, which is the cue to register it again.
     pub fn register_state_field_index(
         &self,
         state_id: &str,
@@ -2715,15 +2712,12 @@ impl Store {
     /// Returns matching ordinals only — fetch content separately via
     /// `get_state_item`/`get_state_slice`.
     ///
-    /// Returns `None` if no such index is currently registered for the
-    /// current branch (never registered there, wrong kind, poisoned by a
-    /// parse failure, or — the case a pure `switch_branch` hits —
-    /// registered only on a *different* branch than the one you're on now;
-    /// indexes are per branch and a new branch starts with none) — distinct from
-    /// `Some(vec![])`, an index that exists, matches this branch, and has
-    /// no matches in range. Callers that get `None` for an index they
-    /// expect should re-`register_state_field_index` rather than treating
-    /// the empty result as "no data".
+    /// Returns `None` if the current branch hasn't registered the field as a
+    /// `Number` (a branch starts with no registered fields, whatever its
+    /// parent has), or if the state's value isn't a list of JSON items. That
+    /// is distinct from `Some(vec![])`, which says that nothing matched.
+    /// `register_state_field_index` helps in the first case and not in the
+    /// second. An error is a NaN bound or a failed read of the log.
     #[allow(clippy::too_many_arguments)]
     pub fn query_state_index_range(
         &self,
@@ -2734,7 +2728,7 @@ impl Store {
         limit: Option<usize>,
         offset: Option<usize>,
         reverse: bool,
-    ) -> Option<Vec<u32>> {
+    ) -> Result<Option<Vec<u32>>> {
         self.query_state_index_range_on(
             self.branches.current_id(),
             state_id,
@@ -2760,19 +2754,16 @@ impl Store {
         limit: Option<usize>,
         offset: Option<usize>,
         reverse: bool,
-    ) -> Option<Vec<u32>> {
+    ) -> Result<Option<Vec<u32>>> {
         if !self.branch_exists(branch_id) {
-            return None;
+            return Ok(None);
         }
         self.state
             .query_field_index_range(branch_id, state_id, field_path, gte, lte, limit, offset, reverse)
     }
 
     /// Query ordinals of a registered `String` field index equal to `value`,
-    /// scoped to the CURRENT branch. Returns `None` if no such index is
-    /// currently registered for the current branch — see
-    /// `query_state_index_range`'s doc for the `None` vs `Some(vec![])`
-    /// distinction and the branch check.
+    /// scoped to the CURRENT branch. `None` as for `query_state_index_range`.
     pub fn query_state_index_eq(
         &self,
         state_id: &str,
@@ -2780,7 +2771,7 @@ impl Store {
         value: &str,
         limit: Option<usize>,
         offset: Option<usize>,
-    ) -> Option<Vec<u32>> {
+    ) -> Result<Option<Vec<u32>>> {
         self.query_state_index_eq_on(
             self.branches.current_id(),
             state_id,
@@ -2800,22 +2791,22 @@ impl Store {
         value: &str,
         limit: Option<usize>,
         offset: Option<usize>,
-    ) -> Option<Vec<u32>> {
+    ) -> Result<Option<Vec<u32>>> {
         if !self.branch_exists(branch_id) {
-            return None;
+            return Ok(None);
         }
         self.state
             .query_field_index_eq(branch_id, state_id, field_path, value, limit, offset)
     }
 
     /// Distinct values and ordinal counts for a registered `String` field
-    /// index, scoped to the CURRENT branch. Returns `None` if no such index
-    /// is currently registered for the current branch.
+    /// index, scoped to the CURRENT branch. `None` as for
+    /// `query_state_index_range`.
     pub fn get_state_index_value_counts(
         &self,
         state_id: &str,
         field_path: &str,
-    ) -> Option<Vec<(String, u32)>> {
+    ) -> Result<Option<Vec<(String, u32)>>> {
         self.get_state_index_value_counts_on(self.branches.current_id(), state_id, field_path)
     }
 
@@ -2825,9 +2816,9 @@ impl Store {
         branch_id: BranchId,
         state_id: &str,
         field_path: &str,
-    ) -> Option<Vec<(String, u32)>> {
+    ) -> Result<Option<Vec<(String, u32)>>> {
         if !self.branch_exists(branch_id) {
-            return None;
+            return Ok(None);
         }
         self.state.field_index_value_counts(branch_id, state_id, field_path)
     }
@@ -3349,10 +3340,10 @@ impl Store {
     ///
     /// Besides removing the branch, this releases what the store held for
     /// it once this call's checkpoint has saved the deletion: its cached
-    /// state values, field indexes and chain heads, so neither memory nor
-    /// `state.bin` keeps growing with branches that no longer exist. The
-    /// checkpoint writes no field index of the branch, and its heads leave
-    /// `state.bin` at the next `sync`. Records the branch wrote stay in the
+    /// state values, registered fields and chain heads, so neither memory nor
+    /// `state.bin` keeps growing with branches that no longer exist. The last
+    /// two leave their files at the next `sync`, and stay there unused if the
+    /// process dies before it. Records the branch wrote stay in the
     /// append-only log.
     ///
     /// If the checkpoint fails, the error is returned and the branch is
@@ -3416,8 +3407,9 @@ impl Store {
     /// published by the next call all the same: a new field index, a deleted
     /// branch's heads leaving `state.bin`, and a file that is gone or
     /// replaced. [`Store::checkpoint`] and a drop always publish. A failure to
-    /// save `state-indexes.bin` is only logged: field indexes are derived, and
-    /// `register_state_field_index` rebuilds a missing or stale one.
+    /// save `state-indexes.bin` is only logged: it says which fields are
+    /// registered for searches, and `register_state_field_index` registers a
+    /// missing one again.
     ///
     /// Once an fsync of the record log has failed, this call's own or a
     /// periodic one, the records written since the last good fsync may not
@@ -3477,8 +3469,8 @@ impl Store {
     /// logs a warning the first time. On Windows it doesn't wait for the
     /// rename to reach the disk, so after an OS crash or power loss the store
     /// may open from an earlier checkpoint. The record index is rebuilt on
-    /// startup; checkpoint cost depends on state heads, branch metadata, and
-    /// any registered field indexes.
+    /// startup; checkpoint cost depends on state heads and branch
+    /// metadata.
     ///
     /// On Unix, the first time on each open handle, this also syncs the
     /// directories that hold the store's directory, up to the root of its
@@ -3661,7 +3653,7 @@ impl Store {
     }
 
     /// How many times a sync has encoded the state index (`state.bin`) or
-    /// the field indexes (`state-indexes.bin`) since this store was opened.
+    /// the registered fields (`state-indexes.bin`) since this store was opened.
     /// A sync after which neither changed encodes nothing. A diagnostic
     /// counter, like `state_reconstruction_count`.
     pub fn checkpoint_encode_count(&self) -> u64 {
@@ -3669,8 +3661,10 @@ impl Store {
     }
 
     /// Drop every cached materialized state value. The next read of each
-    /// state rebuilds it from the log. For tests and memory pressure; never
-    /// needed for correctness.
+    /// state rebuilds it from the log. This call keeps the field values that
+    /// searches found (one set per registered field, for the head last
+    /// searched), so a search of an unchanged list still reads nothing. For
+    /// tests and memory pressure; never needed for correctness.
     pub fn clear_state_caches(&self) {
         self.state.clear_cache()
     }
@@ -4647,7 +4641,7 @@ mod tests {
     }
 
     #[test]
-    fn registering_a_fresh_field_index_again_reads_no_record() {
+    fn only_a_fields_first_search_reads_records() {
         use crate::records::RECORD_DECODES;
         use crate::state::FieldIndexKind;
         let decodes = || RECORD_DECODES.with(|decodes| decodes.get());
@@ -4693,14 +4687,18 @@ mod tests {
             .unwrap();
         assert_eq!((decodes(), store.state_reconstruction_count()), (0, rebuilds));
         assert_eq!(
-            store.query_state_index_range("messages", "/v", Some(7.0), Some(9.0), None, None, false),
+            store.query_state_index_range("messages", "/v", Some(7.0), Some(9.0), None, None, false).unwrap(),
             Some(vec![7, 8, 9])
         );
+        assert!(decodes() > 0, "the counter sees the first search read the slot");
 
-        store
-            .register_state_field_index("messages", "/w", FieldIndexKind::Number)
-            .unwrap();
-        assert!(decodes() > 0, "the counter sees an index built from the slot");
+        store.clear_state_caches();
+        RECORD_DECODES.with(|decodes| decodes.set(0));
+        assert_eq!(
+            store.query_state_index_range("messages", "/v", Some(62.0), None, None, None, false).unwrap(),
+            Some(vec![62, 63])
+        );
+        assert_eq!(decodes(), 0);
     }
 
     #[test]
@@ -6153,28 +6151,27 @@ mod tests {
         assert_eq!(store.state.head_count(), baseline_heads * 21);
         store.sync().unwrap();
         assert!(fs::metadata(&state_bin).unwrap().len() > baseline_size * 10);
-        assert!(fs::metadata(&indexes_bin).unwrap().len() > baseline_indexes + 20 * 20);
+        assert!(fs::metadata(&indexes_bin).unwrap().len() > baseline_indexes);
 
         for (name, child) in &ids {
             store.delete_branch(name).unwrap();
             assert_eq!(
-                store.query_state_index_range_on(*child, "s0", "/n", None, None, None, None, false),
+                store.query_state_index_range_on(*child, "s0", "/n", None, None, None, None, false).unwrap(),
                 None
             );
         }
         // A deletion checkpoints before it returns: that checkpoint wrote
         // state.bin with the heads still in it, then branches.bin without the
-        // branch, and only then let the heads go...
+        // branch, and only then let the heads go, and the registered fields
+        // with them...
         assert_eq!(store.state.head_count(), baseline_heads);
-        // ...the field indexes (derived data) were set aside at once, so the
-        // same checkpoint already wrote a file without them...
-        assert_eq!(fs::metadata(&indexes_bin).unwrap().len(), baseline_indexes);
-        // ...and state.bin, which the last deletion's checkpoint wrote with
-        // that branch's heads still in it, is back to its size at the
-        // following sync.
+        // ...so both files, which the last deletion's checkpoint wrote with
+        // that branch still in them, are back to their size at the following
+        // sync.
         assert!(fs::metadata(&state_bin).unwrap().len() > baseline_size);
         store.sync().unwrap();
         assert_eq!(fs::metadata(&state_bin).unwrap().len(), baseline_size);
+        assert_eq!(fs::metadata(&indexes_bin).unwrap().len(), baseline_indexes);
 
         // The parent is intact, in memory and after a reopen.
         let expected = store.get_state("s0").unwrap().unwrap();
@@ -6500,6 +6497,7 @@ mod tests {
             |store| {
                 store
                     .query_state_index_range("items", "/v", None, None, None, None, false)
+                    .unwrap()
                     .is_some()
             },
         );
