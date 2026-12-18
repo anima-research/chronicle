@@ -7,6 +7,7 @@
 mod cache;
 mod chain_walk;
 mod field_index;
+mod logged_items;
 mod manager;
 mod operations;
 mod tracked;

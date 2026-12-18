@@ -2040,10 +2040,13 @@ impl Store {
 
     /// Get a slice of an AppendLog state.
     ///
-    /// Served from the state manager's per-item cache: the full state is
-    /// materialized and split at most once per head_offset, after which
-    /// slices are O(returned data). The result is the items re-joined as a
-    /// JSON array (item bytes verbatim).
+    /// Served from the state manager's per-item cache: the chain is read once
+    /// per head for where the log holds each item, and each call then reads
+    /// the items it returns from the log, but for the few the cache holds
+    /// itself. A list with a record from before 0.3.0, or a `Delta`, at or
+    /// after its last full snapshot is materialized and split instead, once
+    /// per head, and its items are kept in memory. The result is the items
+    /// joined as a JSON array.
     ///
     /// - `offset`: Starting index (0-based from beginning of array)
     /// - `limit`: Maximum number of items to return
@@ -2075,11 +2078,11 @@ impl Store {
         let start = offset.min(items.len());
         let end = offset.saturating_add(limit).min(items.len());
 
-        Ok(Some(StateManager::join_items(&items, start, end)))
+        Ok(Some(items.to_json(start, end)?))
     }
 
-    /// The items of an AppendLog state on the given branch, each as its raw
-    /// JSON bytes, without copying them: the returned value is the cached
+    /// The items of an AppendLog state on the given branch, which are read
+    /// from the log as they are asked for. The returned value is the cached
     /// one, shared with every other reader and with any other branch whose
     /// chain head for this state is at the same log offset.
     pub fn state_items_on(
@@ -5077,6 +5080,133 @@ mod tests {
         assert_eq!(store.current_branch().head, head, "no record");
         assert_eq!(store.stats().unwrap().total_size_bytes, size, "nothing appended to the log");
         assert_eq!(store.append_many_to_state_json("s", &[json!("a")]).unwrap().first_ordinal, 3);
+    }
+
+    fn counted(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, work: impl FnOnce()) -> u64 {
+        let before = counter.with(|count| count.get());
+        work();
+        counter.with(|count| count.get()) - before
+    }
+
+    /// A release before 0.3.0 wrote state records as JSON, and the items of a
+    /// list that has one can't be read from the log one by one. Finding that
+    /// out takes one walk of the records above it, and reading the list a
+    /// second one, whichever call comes first. A full snapshot ends it.
+    #[test]
+    fn a_list_with_a_record_from_before_0_3_is_walked_once_to_find_it() {
+        use crate::records::{RANGE_READS, RECORD_DECODES};
+        let dir = TempDir::new().unwrap();
+        drop(reopened_with_items(&dir, 0));
+        {
+            let log = RecordLog::open(test_config(&dir).path.join("records.log")).unwrap();
+            let update = StateUpdateRecord {
+                record_id: RecordId(0),
+                global_sequence: Sequence(1),
+                state_id: "s".into(),
+                prev_update_offset: None,
+                operation: StateOperation::Snapshot(b"[0,1]".to_vec()),
+                timestamp: Timestamp::now(),
+            };
+            let old = RecordInput::raw("state_update", serde_json::to_vec(&update).unwrap());
+            log.append(old, BranchId(1), Sequence(1)).unwrap();
+            log.sync().unwrap();
+        }
+        let store = reopen(test_config(&dir));
+        store.set_auto_snapshot(false);
+        for i in 2..5 {
+            store.update_state("s", StateOperation::Append(format!("{i}").into_bytes())).unwrap();
+        }
+        let slice = || assert_eq!(store.get_state_slice("s", 0, 9).unwrap().unwrap(), b"[0,1,2,3,4]");
+        let item = || assert_eq!(store.get_state_item("s", 1).unwrap().unwrap(), b"1");
+        let value = || assert_eq!(store.get_state("s").unwrap().unwrap(), b"[0,1,2,3,4]");
+
+        let calls: [&dyn Fn(); 3] = [&slice, &item, &value];
+        for first in calls {
+            store.clear_state_caches();
+            assert_eq!(counted(&RECORD_DECODES, first), 4 + 4, "one walk of the four records to look, one to read");
+            for next in calls {
+                assert_eq!(counted(&RECORD_DECODES, next), 0);
+            }
+        }
+
+        store.compact_state("s").unwrap().unwrap();
+        store.clear_state_caches();
+        assert_eq!(counted(&RECORD_DECODES, slice), 1, "the snapshot alone");
+        assert_eq!(counted(&RANGE_READS, item), 1, "its items stay in the log");
+    }
+
+    /// Ordinals that follow one another are one read of the log, in whatever
+    /// order and however often they are asked for.
+    #[test]
+    fn ordinals_are_read_by_run() {
+        use crate::records::RANGE_READS;
+        let dir = TempDir::new().unwrap();
+        let store = reopened_with_items(&dir, 0);
+        let items = (0..600).map(|i| format!("\"item {i}\"").into_bytes()).collect();
+        store.append_many_to_state("s", items).unwrap();
+        store.clear_state_caches();
+        assert_eq!(store.get_state_item("s", 0).unwrap().unwrap(), b"\"item 0\"");
+
+        let mut ordinals: Vec<usize> = (100..400).rev().collect();
+        ordinals.extend([600, 250, 501, usize::MAX, 500, 250]);
+        let expected: Vec<Option<Vec<u8>>> = ordinals
+            .iter()
+            .map(|&i| (i < 600).then(|| format!("\"item {i}\"").into_bytes()))
+            .collect();
+        let reads = counted(&RANGE_READS, || {
+            assert_eq!(store.get_state_items_by_ordinal("s", &ordinals).unwrap(), expected);
+        });
+        assert_eq!(reads, 2, "100 to 399, and 500 with 501");
+        let reads = counted(&RANGE_READS, || {
+            let past = store.get_state_items_by_ordinal("s", &[600, 601]).unwrap();
+            assert!(past.len() == 2 && past.iter().all(Option::is_none));
+        });
+        assert_eq!(reads, 0);
+    }
+
+    /// The first change of a list that was read from a full snapshot reads
+    /// its items again, while other reads go on. If that fails the write
+    /// stands, the next read goes to the log, and a branch that shares the
+    /// items reads them for its own write.
+    #[test]
+    fn a_write_that_reads_a_lists_items_holds_up_no_reader() {
+        use crate::records::{RANGE_READS, RECORD_DECODES};
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(reopened_with_items(&dir, 0));
+        let main = store.current_branch().id;
+        let slice = |branch| store.get_state_slice_on(branch, "s", 0, 9).map(|slice| slice.unwrap());
+        let write = |branch, operation| {
+            store.update_state_on(branch, "s", operation).unwrap();
+        };
+        let append = |branch, item: &[u8]| write(branch, StateOperation::Append(item.to_vec()));
+        write(main, StateOperation::Set(b"[1,2]".to_vec()));
+        assert_eq!(slice(main).unwrap(), b"[1,2]");
+
+        let (seen, reads) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&store);
+        store.state.set_test_hook("write: cached items read", move |_| {
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(reader.get_state_slice("s", 0, 9).unwrap()));
+            seen.send(finished.recv_timeout(std::time::Duration::from_secs(10))).unwrap();
+        });
+        assert_eq!(counted(&RANGE_READS, || append(main, b"3")), 1);
+        assert_eq!(reads.try_recv().unwrap(), Ok(Some(b"[1,2]".to_vec())), "a read during the write");
+        let decodes = counted(&RECORD_DECODES, || assert_eq!(slice(main).unwrap(), b"[1,2,3]"));
+        assert_eq!(decodes, 0, "the cached items followed the write");
+        assert_eq!(counted(&RANGE_READS, || append(main, b"4")), 0, "only the first write reads them");
+
+        write(main, StateOperation::Set(b"[5]".to_vec()));
+        let fork = store.create_branch("fork", None).unwrap().id;
+        assert_eq!((slice(main).unwrap(), slice(fork).unwrap()), (b"[5]".to_vec(), b"[5]".to_vec()));
+        *store.log.read_failures.lock() = 2;
+        append(main, b"6");
+        assert_eq!(*store.log.read_failures.lock(), 1, "the write's read failed, and the write stands");
+        let error = slice(main).unwrap_err().to_string();
+        assert!(error.contains("injected read failure"), "the next read says so: {error}");
+        assert_eq!(slice(main).unwrap(), b"[5,6]");
+        assert_eq!(counted(&RANGE_READS, || append(fork, b"7")), 1);
+        let decodes = counted(&RECORD_DECODES, || assert_eq!(slice(fork).unwrap(), b"[5,7]"));
+        assert_eq!(decodes, 0, "the failure isn't remembered");
     }
 
     /// A store whose state "s" holds `items` items under a stored count of
