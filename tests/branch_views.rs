@@ -530,7 +530,7 @@ fn operations_on_a_deleted_branch_fail_cleanly() {
     assert_eq!(store.snapshot_needed_on(child, "messages"), None);
     assert!(store.get_compaction_stats_on(child, "messages").is_none());
     assert_eq!(
-        store.query_state_index_range_on(child, "messages", "/i", None, None, None, None, false),
+        store.query_state_index_range_on(child, "messages", "/i", None, None, None, None, false).unwrap(),
         None
     );
 
@@ -637,11 +637,11 @@ fn subscription_catch_up_replays_the_named_branch() {
 // =============================================================================
 
 fn ts_range(store: &Store, branch: BranchId, gte: f64, lte: f64) -> Option<Vec<u32>> {
-    store.query_state_index_range_on(branch, "messages", "/ts", Some(gte), Some(lte), None, None, false)
+    store.query_state_index_range_on(branch, "messages", "/ts", Some(gte), Some(lte), None, None, false).unwrap()
 }
 
 fn by_channel(store: &Store, branch: BranchId, channel: &str) -> Option<Vec<u32>> {
-    store.query_state_index_eq_on(branch, "messages", "/channel", channel, None, None)
+    store.query_state_index_eq_on(branch, "messages", "/channel", channel, None, None).unwrap()
 }
 
 #[test]
@@ -688,7 +688,7 @@ fn parent_field_index_survives_child_writes() {
         assert_eq!(by_channel(&store, main, "even"), Some(vec![0, 2, 4, 6, 8]));
         assert_eq!(by_channel(&store, main, "child"), Some(vec![]));
         assert_eq!(
-            store.get_state_index_value_counts_on(main, "messages", "/channel"),
+            store.get_state_index_value_counts_on(main, "messages", "/channel").unwrap(),
             Some(vec![("even".to_string(), 5), ("odd".to_string(), 5)])
         );
         // The child still has none: its writes did not manufacture one.

@@ -77,6 +77,9 @@ fn assert_published_without_truncating(name: &str) {
     let previous_bytes = fs::read(&checkpoint).unwrap();
     let mut previous_file = File::open(&checkpoint).unwrap();
     append(&store, 20);
+    store
+        .register_state_field_index("messages", "/channel", FieldIndexKind::String)
+        .unwrap();
     store.create_branch("feature", None).unwrap();
     store.sync().unwrap();
 
@@ -106,7 +109,7 @@ fn assert_published_without_truncating(name: &str) {
             None,
             None,
             false
-        ),
+        ).unwrap(),
         Some(vec![0, 1]),
     );
 }
@@ -158,6 +161,9 @@ fn sync_only_republishes_metadata_that_changed() {
     assert_ne!(raw[2], first[2], "the new branch head must persist");
 
     append(&store, 20);
+    store
+        .register_state_field_index("messages", "/channel", FieldIndexKind::String)
+        .unwrap();
     store.sync().unwrap();
     let state = identities();
     for i in 0..names.len() {
