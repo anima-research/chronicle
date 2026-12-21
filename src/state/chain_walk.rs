@@ -1,85 +1,101 @@
 use crate::error::Result;
 use crate::records::RecordLog;
-use crate::types::{Sequence, StateOperation, StateUpdateRecord};
+use crate::types::{Record, Sequence, StateOperation, StateUpdateRecord};
 
-pub(crate) struct ChainWalk<'a> {
+/// How a record bears on the ones before it in its chain.
+pub(crate) enum Reach {
+    /// It holds the whole value, so the walk ends with it.
+    Whole,
+    /// It holds every change since the snapshot before it, so the walk goes
+    /// on to that snapshot.
+    SinceSnapshot,
+    /// It changes the value before it.
+    Change,
+}
+
+/// What a walk reads from a record.
+pub(crate) struct Step<T> {
+    /// The offset of the record before it in the chain.
+    pub(crate) prev: Option<u64>,
+    pub(crate) reach: Reach,
+    pub(crate) value: T,
+}
+
+type DecodeOperation = fn(&Record, u64, bool) -> Result<Step<StateOperation>>;
+
+/// What it takes to rebuild a state at `head_offset`, newest first.
+///
+/// `decode` reads each record, given its offset and whether a newer snapshot
+/// covers it, in which case a `Change` is left out.
+pub(crate) struct ChainWalk<'a, F = DecodeOperation> {
     log: &'a RecordLog,
     next: Option<u64>,
     at: Option<Sequence>,
     first: Option<u64>,
-    behind_delta: bool,
-    done: bool,
+    covered: bool,
+    decode: F,
 }
 
 impl<'a> ChainWalk<'a> {
     pub(crate) fn new(log: &'a RecordLog, head_offset: u64, at: Option<Sequence>) -> Self {
-        Self {
-            log,
-            next: Some(head_offset),
-            at,
-            first: None,
-            behind_delta: false,
-            done: false,
-        }
+        Self::decoding(log, head_offset, at, |record, _, _| {
+            let update = StateUpdateRecord::decode(record)?;
+            let reach = match &update.operation {
+                StateOperation::Snapshot(_) | StateOperation::Set(_) => Reach::Whole,
+                StateOperation::DeltaSnapshot(_) | StateOperation::TreeDeltaSnapshot(_) => {
+                    Reach::SinceSnapshot
+                }
+                _ => Reach::Change,
+            };
+            Ok(Step { prev: update.prev_update_offset, reach, value: update.operation })
+        })
+    }
+}
+
+impl<'a, F> ChainWalk<'a, F> {
+    pub(crate) fn decoding<T>(
+        log: &'a RecordLog,
+        head_offset: u64,
+        at: Option<Sequence>,
+        decode: F,
+    ) -> Self
+    where
+        F: FnMut(&Record, u64, bool) -> Result<Step<T>>,
+    {
+        Self { log, next: Some(head_offset), at, first: None, covered: false, decode }
     }
 
     pub(crate) fn first_offset(&self) -> Option<u64> {
         self.first
     }
+}
 
-    fn read(&mut self) -> Option<Result<StateOperation>> {
-        while let Some(offset) = self.next {
-            let update = match self
+impl<T, F: FnMut(&Record, u64, bool) -> Result<Step<T>>> Iterator for ChainWalk<'_, F> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(offset) = self.next.take() {
+            let read = self
                 .log
                 .read_at(offset)
-                .and_then(|record| Ok((record.sequence, StateUpdateRecord::decode(&record)?)))
-            {
+                .and_then(|record| Ok((record.sequence, (self.decode)(&record, offset, self.covered)?)));
+            let (sequence, step) = match read {
                 Ok(read) => read,
                 Err(e) => return Some(Err(e)),
             };
-            let (sequence, update) = update;
-            self.next = update.prev_update_offset;
+            self.next = step.prev;
             if self.at.is_some_and(|at| sequence > at) {
                 continue;
             }
             self.first.get_or_insert(offset);
-            return Some(Ok(update.operation));
+            match step.reach {
+                Reach::Whole => self.next = None,
+                Reach::SinceSnapshot => self.covered = true,
+                Reach::Change if self.covered => continue,
+                Reach::Change => {}
+            }
+            return Some(Ok(step.value));
         }
         None
-    }
-}
-
-impl Iterator for ChainWalk<'_> {
-    type Item = Result<StateOperation>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.done {
-                return None;
-            }
-            let op = match self.read() {
-                None => {
-                    self.done = true;
-                    return None;
-                }
-                Some(Err(e)) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-                Some(Ok(op)) => op,
-            };
-            match op {
-                StateOperation::Snapshot(_) | StateOperation::Set(_) => {
-                    self.done = true;
-                    return Some(Ok(op));
-                }
-                StateOperation::DeltaSnapshot(_) | StateOperation::TreeDeltaSnapshot(_) => {
-                    self.behind_delta = true;
-                    return Some(Ok(op));
-                }
-                _ if self.behind_delta => {}
-                _ => return Some(Ok(op)),
-            }
-        }
     }
 }
