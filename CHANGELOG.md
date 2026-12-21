@@ -12,6 +12,40 @@ Releases up to and including 0.2.7 predate this file; for their contents see
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-21
+
+### Breaking
+
+- **Rust callers of field queries:** `Store::query_state_index_range`,
+  `query_state_index_eq` and `get_state_index_value_counts`, their `_on`
+  forms, and the `StateManager` methods behind them return
+  `Result<Option<_>>`, since a query can now read the log.
+  `FieldIndexManager` is no longer exported.
+- **Node callers of field queries:** the three queries throw where the log
+  can't be read.
+- **Both:** a range query with a NaN bound is an error. Registering a field no
+  longer fails for a state that isn't a list of JSON items. The queries return
+  `None` (`null` in Node) for one, and registering the field again doesn't
+  change that.
+
+### Added
+
+- `getBlobLen(hash)` (Rust: `Store::blob_len`) gives a blob's length without
+  reading its content, so a caller that only weighs its blobs, such as
+  context-manager counting a history's images at start, doesn't read them all.
+  Null for a blob that isn't stored. A damaged length throws, as in `getBlob`;
+  damaged content shows only there. The store format is unchanged.
+
+### Changed
+
+- Opening a store reads `records.log` through a 4 MiB buffer in its validation scan and record index rebuild, instead of a seek and a dozen small reads per record; every record is still checked.
+
+- `state-indexes.bin` names the registered fields only, not their values, so an
+  append to an indexed list no longer makes the next sync write them all.
+- `registerStateFieldIndex()` reads nothing: the first query of a field reads
+  the list. Stores open both ways with older releases, which build their
+  indexes again when a field is next registered.
+
 ## 0.8.1 — 2026-12-14
 
 ### Changed

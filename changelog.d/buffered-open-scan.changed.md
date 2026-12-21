@@ -1,1 +1,0 @@
-- Opening a store reads `records.log` through a 4 MiB buffer in its validation scan and record index rebuild, instead of a seek and a dozen small reads per record; every record is still checked.
