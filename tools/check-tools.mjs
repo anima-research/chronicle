@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { crc32 } from 'node:zlib';
 import { dirname, join, relative } from 'node:path';
@@ -423,6 +423,44 @@ try {
   console.log(`ok: the store holds ${kinds.join(', ')}`);
 
   exitsZero('trim-records-log.py', join(built, 'records.log'));
+  // A torn end behind a record of over 200 MB, the size of a long list's full snapshot: only the end goes.
+  const largest = withAppendedRecord(built, 'trim-large', held[0], Buffer.alloc(201 << 20)).store;
+  const largeLog = join(largest, 'records.log');
+  const whole = statSync(largeLog).size;
+  const tail = readFileSync(join(built, 'records.log')).subarray(0, 60);
+  appendFileSync(largeLog, tail);
+  const trimmed = exitsZero('trim-records-log.py', largeLog, '--apply');
+  assert.ok(trimmed.out.includes(`TRUNCATED to ${whole};`) && statSync(largeLog).size === whole, `trim-records-log.py should cut only the torn end behind a large record:\n${trimmed.out}`);
+  assert.ok(readFileSync(`${largeLog}.tail-junk`).equals(tail), 'trim-records-log.py should keep what it cut');
+  appendFileSync(largeLog, tail.subarray(0, 30));
+  exitsZero('trim-records-log.py', largeLog, '--apply');
+  assert.ok(readFileSync(`${largeLog}.tail-junk`).equals(tail) && readFileSync(`${largeLog}.tail-junk.2`).equals(tail.subarray(0, 30)), 'a second cut should leave what the first one saved');
+  // A record that a running host writes once the end has been saved would be in neither file after a cut.
+  const grownLog = join(scratch, 'trim-grown.log');
+  const torn = Buffer.concat([readFileSync(join(built, 'records.log')), tail]);
+  writeFileSync(grownLog, torn);
+  const grown = python(['-c', `
+import runpy, shutil, sys
+copy = shutil.copyfileobj
+def then_the_host_writes(src, out):
+    copy(src, out)
+    with open(sys.argv[1], 'ab') as log: log.write(b'more')
+shutil.copyfileobj = then_the_host_writes
+runpy.run_path(${JSON.stringify(join(tools, 'trim-records-log.py'))}, run_name='__main__')
+`, grownLog, '--apply']);
+  assert.ok(grown.status === 1 && grown.err.includes('changed while this ran, so nothing was cut'), `trim-records-log.py on a log that grew exited ${grown.status}:\n${grown.out}${grown.err}`);
+  assert.ok(readFileSync(grownLog).equals(Buffer.concat([torn, Buffer.from('more')])), 'trim-records-log.py should leave a log that grew as it is');
+  // One damaged byte with whole records after it: chronicle refuses that log, and the tool cuts nothing.
+  const holed = join(scratch, 'trim-hole');
+  cpSync(built, holed, { recursive: true });
+  const holedLog = readFileSync(join(holed, 'records.log'));
+  holedLog[held[2].payload] ^= 0xff;
+  writeFileSync(join(holed, 'records.log'), holedLog);
+  assert.throws(() => JsStore.open({ path: holed }), /valid records after it/, 'the premise: chronicle refuses a damaged record that valid ones follow');
+  const refused = python([join(tools, 'trim-records-log.py'), join(holed, 'records.log'), '--apply']);
+  assert.ok(refused.status === 1 && refused.out.includes(`NOT A TORN TAIL: a whole record follows at ${held[3].record}.`), `trim-records-log.py on a damaged record inside the log exited ${refused.status}:\n${refused.out}${refused.err}`);
+  assert.ok(readFileSync(join(holed, 'records.log')).equals(holedLog) && !existsSync(join(holed, 'records.log.tail-junk')), 'trim-records-log.py should change nothing there');
+  console.log('ok: trim-records-log.py cuts a torn end behind a record of 201 MB, and nothing where whole records follow the damage');
   const report = exitsZero('chain-report.py', join(built, 'records.log'));
   const messageUpdates = held.filter(({ state }) => state === 'messages').length;
   assert.match(report.out, new RegExp(`^chain0: ops=${messageUpdates} appends=16 `, 'm'),
