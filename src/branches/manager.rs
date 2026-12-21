@@ -318,7 +318,7 @@ impl BranchManager {
     ///
     /// For each branch we clamp the head to `max(branch_point, log_max)` where
     /// `log_max` is the highest sequence the log actually holds for that branch
-    /// (from [`RecordLog::max_sequences`]). The `branch_point` floor preserves
+    /// (from the record index). The `branch_point` floor preserves
     /// heads inherited from a parent for branches that have no records of their
     /// own yet.
     ///

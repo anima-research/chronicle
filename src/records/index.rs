@@ -1,15 +1,69 @@
 //! Record indices for efficient lookups.
 //!
-//! Indices are rebuilt from the record log on startup rather than persisted.
-//! This gives O(1) sync time at the cost of O(N) startup time, which is
-//! acceptable for stores up to millions of records (rebuilds in seconds).
+//! They are kept in memory. `records.idx` holds a copy, in blocks that are
+//! only appended, so that an open reads just the log after the last block.
+//! The file is derived from the log: without it, an open reads the whole log,
+//! and a log long enough gets the file again.
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::records::RecordLog;
 use crate::types::{BranchId, Record, RecordId, Sequence};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// Starts each block of `records.idx`, before the length and the CRC-32 of
+/// the [`Block`] in MessagePack. The last byte is the version.
+const BLOCK_MAGIC: &[u8; 4] = b"RIX\x02";
+
+/// The index rows of one stretch of the log.
+#[derive(Default, Serialize, Deserialize)]
+struct Block {
+    start: u64,
+    end: u64,
+    /// The last record's, to tell this log from another one.
+    timestamp: i64,
+    /// Length of the longest record up to `end`.
+    longest: u64,
+    rows: Vec<Row>,
+}
+
+impl Block {
+    /// Whether it goes on from `last` as every save does: with a row for each
+    /// record, in log order, and the longest record up to its end.
+    fn follows(&self, last: &Block) -> bool {
+        let ends = self.rows.iter().skip(1).map(|row| row.offset).chain([self.end]);
+        let mut lens = self.rows.iter().zip(ends).map(|(row, end)| end.checked_sub(row.offset).filter(|len| *len > 0));
+        self.start == last.end
+            && self.rows.first().is_some_and(|row| row.offset == self.start)
+            && last.rows.last().into_iter().chain(&self.rows).is_sorted_by(|a, b| a.id.0 < b.id.0)
+            && lens.try_fold(last.longest, |longest, len| Some(longest.max(len?))) == Some(self.longest)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Row {
+    id: RecordId,
+    branch: BranchId,
+    sequence: Sequence,
+    offset: u64,
+    record_type: String,
+    caused_by: Vec<RecordId>,
+    linked_to: Vec<RecordId>,
+}
+
+/// What `records.idx` lacks.
+#[derive(Default)]
+struct Unsaved {
+    /// `None` for an index that isn't saved, or no longer can be.
+    path: Option<PathBuf>,
+    /// Where the file's last good block ends.
+    file_len: u64,
+    block: Block,
+}
 
 /// Index mapping sequence numbers to file offsets.
 pub struct RecordIndex {
@@ -35,10 +89,20 @@ pub struct RecordIndex {
 
     /// linked_to index: record_id -> records that have it in linked_to.
     linked_to_index: RwLock<HashMap<RecordId, Vec<RecordId>>>,
+
+    unsaved: Mutex<Unsaved>,
 }
 
 impl RecordIndex {
-    /// Create a new empty index.
+    /// A block is saved once it has this many rows or covers this much log.
+    const BLOCK_ROWS: usize = 8 * 1024;
+    pub(crate) const BLOCK_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// A closing store saves its last rows if they cover this much log, so
+    /// every open still checks the whole log of a small store.
+    pub(crate) const CLOSE_LOG_BYTES: u64 = 1024 * 1024;
+
+    /// Create a new empty index, which isn't saved.
     pub fn new(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 
@@ -49,6 +113,7 @@ impl RecordIndex {
             type_index: RwLock::new(HashMap::new()),
             caused_by_index: RwLock::new(HashMap::new()),
             linked_to_index: RwLock::new(HashMap::new()),
+            unsaved: Mutex::default(),
         })
     }
 
@@ -57,21 +122,9 @@ impl RecordIndex {
     /// This scans the entire log sequentially and builds all indexes.
     /// For a store with 1M records, this typically takes 1-3 seconds on SSD.
     pub fn rebuild_from_log(path: impl AsRef<Path>, log: &RecordLog) -> Result<Self> {
-        Self::rebuild_from_log_with(path, log, |_, _| Ok(()))
-    }
-
-    /// Visit records during the existing startup scan, so state recovery does
-    /// not need another full pass over the log.
-    pub(crate) fn rebuild_from_log_with(
-        path: impl AsRef<Path>,
-        log: &RecordLog,
-        mut visit: impl FnMut(u64, &Record) -> Result<()>,
-    ) -> Result<Self> {
         let index = Self::new(path)?;
 
         log.for_each_buffered(|offset, record| {
-            visit(offset, &record)?;
-
             // Add to all indexes
             index.add(
                 record.id,
@@ -88,11 +141,193 @@ impl RecordIndex {
         Ok(index)
     }
 
-    /// Load index - for backwards compatibility, just creates empty index.
-    /// Use `rebuild_from_log` after opening the log to populate it.
-    #[deprecated(note = "Use rebuild_from_log instead")]
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::new(path)
+    /// The index saved at `path`, for a log of `log_len` bytes. `record_at`
+    /// reads the log's record at an offset, and says where it ends.
+    ///
+    /// Blocks count up to the first one that is damaged or past the log's
+    /// end. A log only grows, so if the last row's record is in its place,
+    /// the rows before it are right too; if not, no row is used. That holds
+    /// for the tools as well: `trim-records-log.py` cuts only the log's end,
+    /// and `compact-set-states.py` moves every record after its first change.
+    pub(crate) fn load(
+        path: PathBuf,
+        log_len: u64,
+        record_at: impl FnOnce(u64) -> Result<(Record, u64)>,
+    ) -> Result<Self> {
+        let mut index = Self::new(&path)?;
+        let (mut file_len, mut last) = (0, Block::default());
+        if let Ok(file) = File::open(&path) {
+            let mut file = BufReader::new(file);
+            while let Some((block, len)) = Self::read_block(&mut file) {
+                if !block.follows(&last) || block.end > log_len {
+                    break;
+                }
+                for row in &block.rows {
+                    index.add(
+                        row.id,
+                        row.branch,
+                        row.sequence,
+                        row.offset,
+                        &row.record_type,
+                        &row.caused_by,
+                        &row.linked_to,
+                    );
+                }
+                file_len += len;
+                last = block;
+            }
+        }
+        if let Some(row) = last.rows.last() {
+            let is_there = record_at(row.offset).is_ok_and(|(record, end)| {
+                record.id == row.id
+                    && record.branch == row.branch
+                    && record.sequence == row.sequence
+                    && record.timestamp.0 == last.timestamp
+                    && end == last.end
+            });
+            if !is_there {
+                tracing::warn!(
+                    path = %path.display(),
+                    "the saved record index describes another log; reading the whole log"
+                );
+                (index, file_len, last) = (Self::new(&path)?, 0, Block::default());
+            }
+        }
+        *index.unsaved.get_mut() = Unsaved {
+            path: Some(path),
+            file_len,
+            block: Block { start: last.end, end: last.end, longest: last.longest, ..Block::default() },
+        };
+        Ok(index)
+    }
+
+    /// The next block of `records.idx` and its length, if it is whole.
+    fn read_block(file: &mut impl Read) -> Option<(Block, u64)> {
+        let mut header = [0; 12];
+        file.read_exact(&mut header).ok()?;
+        let (magic, rest) = header.split_at(4);
+        let (len, checksum) = rest.split_at(4);
+        if magic != BLOCK_MAGIC {
+            return None;
+        }
+        let len = u32::from_le_bytes(len.try_into().ok()?) as u64;
+        let mut body = Vec::new();
+        file.take(len).read_to_end(&mut body).ok()?;
+        // The checksum doesn't cover the length, and the file can end first.
+        if body.len() as u64 != len || crc32fast::hash(&body).to_le_bytes() != checksum {
+            return None;
+        }
+        Some((rmp_serde::from_slice(&body).ok()?, header.len() as u64 + len))
+    }
+
+    /// Append the rows that `records.idx` lacks, once they fill a block or
+    /// cover `log_bytes` of the log. The log must be on disk up to the last
+    /// of them. A failure ends the saving until the next open, which then
+    /// reads more of the log: each retry would encode ever more rows.
+    pub(crate) fn save(&self, log_bytes: u64) {
+        let mut unsaved = self.unsaved.lock();
+        let Unsaved { path: Some(path), file_len, block } = &mut *unsaved else {
+            return;
+        };
+        if block.rows.is_empty() || (block.rows.len() < Self::BLOCK_ROWS && block.end - block.start < log_bytes) {
+            return;
+        }
+        match Self::write_block(path, *file_len, block) {
+            Ok(len) => {
+                *file_len += len;
+                *block = Block { start: block.end, end: block.end, longest: block.longest, ..Block::default() };
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "cannot save the record index; the next open will read the log from here on"
+                );
+                block.rows = Vec::new();
+                unsaved.path = None;
+            }
+        }
+    }
+
+    fn write_block(path: &Path, at: u64, block: &Block) -> Result<u64> {
+        let body = rmp_serde::to_vec(block).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let len = u32::try_from(body.len()).map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let mut bytes = BLOCK_MAGIC.to_vec();
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+        // Cuts off what a save that stopped part way left.
+        file.set_len(at)?;
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(&bytes)?;
+        Ok(bytes.len() as u64)
+    }
+
+    /// Index the log's next record, which lies at `offset..end`.
+    pub(crate) fn add_record(&self, record: &Record, offset: u64, end: u64) {
+        self.add(
+            record.id,
+            record.branch,
+            record.sequence,
+            offset,
+            &record.record_type,
+            &record.caused_by,
+            &record.linked_to,
+        );
+        let mut unsaved = self.unsaved.lock();
+        unsaved.block.end = end;
+        unsaved.block.longest = unsaved.block.longest.max(end - offset);
+        if unsaved.path.is_none() {
+            return;
+        }
+        unsaved.block.timestamp = record.timestamp.0;
+        unsaved.block.rows.push(Row {
+            id: record.id,
+            branch: record.branch,
+            sequence: record.sequence,
+            offset,
+            record_type: record.record_type.clone(),
+            caused_by: record.caused_by.clone(),
+            linked_to: record.linked_to.clone(),
+        });
+    }
+
+    /// Where the indexed part of the log ends.
+    pub(crate) fn log_end(&self) -> u64 {
+        self.unsaved.lock().block.end
+    }
+
+    /// How much of `records.idx` holds saved rows.
+    pub(crate) fn saved_len(&self) -> u64 {
+        self.unsaved.lock().file_len
+    }
+
+    /// Length of the longest record.
+    pub(crate) fn longest(&self) -> u64 {
+        self.unsaved.lock().block.longest
+    }
+
+    /// Highest record ID, 0 for an empty log.
+    pub(crate) fn max_id(&self) -> u64 {
+        self.id_to_offset.read().keys().map(|id| id.0).max().unwrap_or(0)
+    }
+
+    /// Highest sequence of each branch.
+    pub(crate) fn max_sequences(&self) -> HashMap<BranchId, Sequence> {
+        // In ascending order, so a branch's last sequence is the one kept.
+        self.entries.read().keys().copied().collect()
+    }
+
+    /// Offsets of a type's records after `offset`, in log order.
+    pub(crate) fn offsets_of_type_after(&self, record_type: &str, offset: Option<u64>) -> Vec<u64> {
+        let type_index = self.type_index.read();
+        let id_to_offset = self.id_to_offset.read();
+        let ids = type_index.get(record_type).into_iter().flatten().rev();
+        let mut offsets: Vec<u64> =
+            ids.map(|id| id_to_offset[id]).take_while(|at| offset.is_none_or(|offset| *at > offset)).collect();
+        offsets.reverse();
+        offsets
     }
 
     /// Add an entry to the index.
@@ -260,23 +495,149 @@ impl RecordIndex {
     pub fn count(&self) -> usize {
         self.id_to_offset.read().len()
     }
-
-    /// Save index to file - NO-OP.
-    ///
-    /// Index is no longer persisted; it's rebuilt from the log on startup.
-    /// This method exists for API compatibility but does nothing.
-    #[deprecated(note = "Index is no longer persisted, rebuilt from log on startup")]
-    pub fn save(&self) -> Result<()> {
-        // No-op: index is rebuilt from log on startup
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::RecordInput;
+    use crate::types::{PayloadEncoding, RecordInput, Timestamp};
     use tempfile::TempDir;
+
+    /// The `n`th record of a log whose records are 100 bytes each.
+    fn record(n: u64) -> Record {
+        Record {
+            id: RecordId(n + 1),
+            sequence: Sequence(n + 1),
+            branch: BranchId(1),
+            timestamp: Timestamp(n as i64),
+            record_type: "message".into(),
+            payload: Vec::new(),
+            encoding: PayloadEncoding::Raw,
+            caused_by: vec![RecordId(n)],
+            linked_to: Vec::new(),
+        }
+    }
+
+    fn load(path: &Path, records: u64) -> RecordIndex {
+        RecordIndex::load(path.into(), records * 100, |at| Ok((record(at / 100), at + 100))).unwrap()
+    }
+
+    /// Adds these records and saves a block after every tenth.
+    fn add_and_save(index: &RecordIndex, records: std::ops::Range<u64>) {
+        for n in records {
+            index.add_record(&record(n), n * 100, (n + 1) * 100);
+            if n % 10 == 9 {
+                index.save(0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_cut_file_gives_the_blocks_before_the_damage() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("records.idx");
+        let index = load(&path, 30);
+        let ends = [10, 20, 30].map(|end| {
+            add_and_save(&index, end - 10..end);
+            std::fs::metadata(&path).unwrap().len() as usize
+        });
+        let whole = std::fs::read(&path).unwrap();
+
+        for at in 0..whole.len() {
+            let good = ends.iter().filter(|end| **end <= at).count();
+            let mut flipped = whole.clone();
+            flipped[at] ^= 0x10;
+            for bytes in [&flipped[..], &whole[..at]] {
+                std::fs::write(&path, bytes).unwrap();
+                assert_eq!(load(&path, 30).count(), good * 10, "byte {at}");
+            }
+        }
+
+        // The next save writes over what the damage left.
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        add_and_save(&load(&path, 30), 20..30);
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+        let index = load(&path, 30);
+        assert_eq!((index.count(), index.log_end(), index.max_id()), (30, 3000, 30));
+        assert_eq!(index.get_caused_by(RecordId(7)), [RecordId(8)]);
+        assert_eq!(index.offsets_of_type_after("message", Some(2700)), [2800, 2900]);
+    }
+
+    #[test]
+    fn a_block_that_does_not_go_on_from_the_one_before_is_not_used() {
+        let changes: [fn(&mut Block); 8] = [
+            |block| block.rows.clear(),
+            |block| block.rows[0].offset += 1,
+            |block| block.rows[1].offset = 0,
+            |block| block.rows[2].offset = u64::MAX,
+            |block| block.rows[1].id = RecordId(9),
+            |block| block.rows[0].id = RecordId(10),
+            |block| block.longest -= 1,
+            |block| block.longest += 1,
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("records.idx");
+            let index = load(&path, 30);
+            add_and_save(&index, 0..10);
+            add_and_save(&index, 10..13);
+            let mut unsaved = index.unsaved.lock();
+            change(&mut unsaved.block);
+            RecordIndex::write_block(&path, unsaved.file_len, &unsaved.block).unwrap();
+            assert_eq!(load(&path, 30).log_end(), 1000, "change {n}");
+        }
+    }
+
+    #[test]
+    fn the_longest_record_of_an_older_block_still_counts() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("records.idx");
+        let add_and_save = |index: &RecordIndex, n: u64, end: u64| {
+            index.add_record(&record(n), n * 100, end);
+            index.save(0);
+        };
+        let index = load(&path, 12);
+        add_and_save(&index, 0, 1000);
+        add_and_save(&index, 10, 1100);
+        add_and_save(&load(&path, 12), 11, 1200);
+        let index = load(&path, 12);
+        assert_eq!((index.count(), index.longest()), (3, 1000));
+    }
+
+    // As on a full disk, where each retry would take longer than the last.
+    #[test]
+    fn after_a_failed_save_the_index_works_and_is_not_saved_again() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("records.idx");
+        let index = load(&path, 30);
+        add_and_save(&index, 0..10);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        add_and_save(&index, 10..20);
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &saved).unwrap();
+        add_and_save(&index, 20..30);
+        assert_eq!((index.count(), index.log_end()), (30, 3000));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(load(&path, 30).log_end(), 1000);
+    }
+
+    #[test]
+    fn an_index_of_another_log_is_not_used() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("records.idx");
+        add_and_save(&load(&path, 30), 0..30);
+
+        // An older copy of the log lacks what the last block covers.
+        assert_eq!(load(&path, 25).count(), 20);
+
+        let another = |at: u64| Ok((Record { timestamp: Timestamp(-1), ..record(at / 100) }, at + 100));
+        assert_eq!(RecordIndex::load(path.clone(), 3000, another).unwrap().count(), 0);
+        let unreadable = |_| Err(StoreError::InvalidFormat("no record".into()));
+        assert_eq!(RecordIndex::load(path, 3000, unreadable).unwrap().count(), 0);
+    }
 
     #[test]
     #[cfg(debug_assertions)]

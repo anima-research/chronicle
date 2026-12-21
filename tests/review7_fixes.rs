@@ -474,7 +474,7 @@ fn a_batch_whose_count_meets_a_damaged_record_is_refused() {
 /// `InvalidFormat`, which says the batch was not recorded, and writes
 /// nothing. The magic and version come before anything the checksum covers
 /// (the payload), so the reader names them first. The damage is made after
-/// open, which checks every record.
+/// open, which checks every record of a store this small.
 #[test]
 fn a_batch_whose_count_meets_a_record_with_bad_framing_is_refused() {
     use std::io::{Seek, SeekFrom, Write};
