@@ -124,6 +124,20 @@ function acceptanceWriter(path) {
 
 if (process.argv[2] === '--acceptance-writer') acceptanceWriter(process.argv[3]);
 
+test('close() saves state.bin after a sync() that left it for later', t => {
+  const f = fixture(t);
+  const store = f.create();
+  // Names of 1,000 characters make state.bin pass 1 MiB.
+  for (let n = 0; n < 1100; n++) store.setStateJson(String(n).padStart(1000, '0'), 1);
+  store.sync();
+  const saved = readFileSync(join(f.path, 'state.bin'));
+  store.setStateJson('late', 1);
+  store.sync();
+  assert(readFileSync(join(f.path, 'state.bin')).equals(saved));
+  store.close();
+  assert(!readFileSync(join(f.path, 'state.bin')).equals(saved));
+});
+
 test('The cursor distinguishes selection refusal from selection whose checkpoint failed', t => {
   const f = fixture(t);
   const store = f.create();

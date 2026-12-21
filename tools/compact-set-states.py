@@ -567,7 +567,8 @@ BRANCH_INDEX_MAGIC = b'BRI\0'
 
 def branch_ids(store):
     """The ids of the branches that branches.bin holds (src/branches/manager.rs, BranchManager::save): BRI\\0, version
-    1, the current branch as a u64, the length as a u64, then MessagePack [branches by id, names, next id]."""
+    1, the current branch as a u64, the length as a u64, then MessagePack [branches by id, names, next id]. After a crash,
+    the newest state change that state.bin lacks can follow: its branch and its sequence, each a u64."""
     try:
         data = read_bytes(os.path.join(store, 'branches.bin'))
     except FileNotFoundError:
@@ -579,7 +580,7 @@ def branch_ids(store):
         index, end = mp_decode(data[21:21 + n])
     except DECODE_ERRORS:
         index, end = None, -1
-    if end != n or len(data) != 21 + n or not (isinstance(index, list) and len(index) == 3 and isinstance(index[0], MpMap)
+    if end != n or len(data) - 21 - n not in (0, 16) or not (isinstance(index, list) and len(index) == 3 and isinstance(index[0], MpMap)
                                                and all(is_count(key) for key, _ in index[0])):
         raise Refusal('branches.bin is not a branch index that this tool reads.')
     return {key for key, _ in index[0]}

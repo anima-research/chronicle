@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { crc32 } from 'node:zlib';
 import { dirname, join, relative } from 'node:path';
@@ -802,6 +802,8 @@ console.error('peak ' + readFileSync('/proc/self/status', 'utf8').match(/VmHWM:\
       for (let n = 0; n < 4; n++) base.setStateJson(WHOLE, { n, padding: 'x'.repeat(200) });
       const last = base.currentSequence();
       base.close();
+      // As a crash can leave it: after its index, branches.bin names a state change that state.bin lacks.
+      appendFileSync(join(tailBase, 'branches.bin'), new Uint8Array(new BigUint64Array([1n, BigInt(last)]).buffer));
       const tailHead = updates(tailBase).at(-1);
       const update = (operation) => new Map([['record_id', 9], ['global_sequence', last + 1], ['state_id', WHOLE],
         ['prev_update_offset', tailHead.record], ['operation', operation], ['timestamp', Date.now() * 1000]]);

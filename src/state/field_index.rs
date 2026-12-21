@@ -210,6 +210,11 @@ impl FieldIndexes {
         Ok(true)
     }
 
+    /// See `Checkpoint::saved_len`.
+    pub(super) fn saved_len(&self, path: &Path) -> Option<u64> {
+        self.checkpoint.saved_len(path)
+    }
+
     /// The registrations saved at `path`, by this release or by one that
     /// saved values too, which are skipped. `None` where there is no such
     /// file or it doesn't read: a search then finds the field unregistered.

@@ -261,6 +261,42 @@ fn crash_writer() {
             )
             .unwrap();
         }
+        "deferred" => {
+            // Names of 1,000 bytes make state.bin pass 1 MiB, so the syncs
+            // after the first leave it, and the open replays both branches.
+            for n in 0..10 {
+                append(&store, "items", json!({"n": n}));
+            }
+            store
+                .register_state_field_index("items", "/n", FieldIndexKind::Number)
+                .unwrap();
+            let side = store.create_branch("side", None).unwrap().id;
+            for n in 0..1100 {
+                set(&store, &format!("{n:01000}"), json!(1));
+            }
+            store.sync().unwrap();
+            let saved = store.checkpoint_encode_count();
+            for operation in [
+                StateOperation::Append(br#"{"n":10}"#.to_vec()),
+                StateOperation::Append(br#"{"n":11}"#.to_vec()),
+                StateOperation::Append(br#"{"n":12}"#.to_vec()),
+                StateOperation::Edit { index: 3, new_value: br#"{"n":99}"#.to_vec() },
+                StateOperation::Redact { start: 1, end: 3 },
+            ] {
+                store.update_state("items", operation).unwrap();
+                store.sync().unwrap();
+            }
+            store
+                .update_state_on(side, "items", StateOperation::Append(b"\"side\"".to_vec()))
+                .unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.checkpoint_encode_count(), saved, "the syncs left the files");
+            std::fs::write(
+                path.join("expected.json"),
+                serde_json::to_vec(&observe(&store)).unwrap(),
+            )
+            .unwrap();
+        }
         "batch" => {
             // Batches past the checkpoint, crossing delta and full
             // snapshots, beside single appends, an edit and a redact, with a
@@ -459,6 +495,25 @@ fn replay_restores_mixed_operations_snapshots_and_field_index() {
             store.get_state_at("items", Sequence(1)).unwrap(),
             Some(br#"[{"n":0}]"#.to_vec())
         );
+    }
+}
+
+/// What the syncs of a store with large files left to the log is back after
+/// a crash, on both branches, and is still there once a drop has saved it.
+#[test]
+fn replay_restores_what_syncs_left_to_the_log() {
+    let dir = TempDir::new().unwrap();
+    crash(dir.path(), "deferred");
+    let expected: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("expected.json")).unwrap()).unwrap();
+    for _ in 0..2 {
+        let store = open_store(dir.path()).unwrap();
+        assert_eq!(observe(&store), expected);
+        assert_eq!(value(&store, "items").as_array().unwrap().len(), 11);
+        let side = store.get_branch("side").unwrap().id;
+        assert_eq!(store.get_state_len_on(side, "items").unwrap(), Some(11));
+        let on_side = store.get_state_on(side, "items").unwrap().unwrap();
+        assert!(on_side.ends_with(b"{\"n\":9},\"side\"]"), "{}", String::from_utf8_lossy(&on_side));
     }
 }
 
