@@ -235,6 +235,10 @@ impl RecordIndex {
 
         let start = (branch, from.unwrap_or(Sequence(0)));
         let end = (branch, to.unwrap_or(Sequence(u64::MAX)));
+        // `BTreeMap::range` panics on a range that ends before it starts.
+        if start > end {
+            return Vec::new();
+        }
 
         if reverse {
             // Iterate backwards from `end` to `start`
@@ -425,6 +429,18 @@ mod tests {
         assert_eq!(results.len(), 5);
         assert_eq!(results[0].0, Sequence(3)); // First result is seq 3
         assert_eq!(results[4].0, Sequence(7)); // Last result is seq 7
+    }
+
+    #[test]
+    fn a_range_that_ends_before_it_starts_is_empty() {
+        let dir = TempDir::new().unwrap();
+        let index = RecordIndex::new(dir.path().join("index.bin")).unwrap();
+        // `BTreeMap::range` doesn't check the range of an empty map.
+        index.add(RecordId(1), BranchId(1), Sequence(3), 0, "message", &[], &[]);
+        for reverse in [false, true] {
+            let found = index.query_range(BranchId(1), Some(Sequence(5)), Some(Sequence(2)), 10, reverse);
+            assert!(found.is_empty());
+        }
     }
 
     #[test]

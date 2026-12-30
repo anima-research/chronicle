@@ -999,7 +999,7 @@ impl Store {
         // Note: We may need to fetch more than `limit` if filtering by type
         let fetch_limit = if types.is_some() {
             // Fetch more to account for filtering; will be limited later
-            limit * 4 + 100
+            limit.saturating_mul(4).saturating_add(100)
         } else {
             limit
         };
@@ -1013,7 +1013,7 @@ impl Store {
         );
 
         // Read records and filter
-        let mut records = Vec::with_capacity(limit);
+        let mut records = Vec::new();
         for (_seq, offset) in offsets {
             if records.len() >= limit {
                 break;
@@ -4637,6 +4637,20 @@ mod tests {
             Some(vec![62, 63])
         );
         assert_eq!(decodes(), 0);
+    }
+
+    #[test]
+    fn a_query_limit_of_any_size_returns_every_match() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::create(test_config(&dir)).unwrap();
+        for i in 0..3 {
+            store.append(RecordInput::json("note", &i).unwrap()).unwrap();
+        }
+        let types = ["note".to_string()];
+        for limit in [1 << 50, usize::MAX] {
+            assert_eq!(store.query_range(None, None, limit, false, None).unwrap().len(), 3);
+            assert_eq!(store.query_range(None, None, limit, true, Some(&types)).unwrap().len(), 3);
+        }
     }
 
     #[test]
