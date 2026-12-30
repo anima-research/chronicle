@@ -1209,17 +1209,17 @@ impl StateManager {
                 // string, ...) where it wanted a sequence as a data error, as
                 // soon as it sees the value's first byte, so malformed bytes
                 // that start like one (`{`, `123abc`) are a data error too.
+                // A string it decodes first, so one that escapes a lone
+                // surrogate half is a syntax error instead.
                 // Only bytes that hold one JSON value are a value that isn't
                 // an array; the rest are malformed, which is an error.
-                Err(e) if e.classify() == serde_json::error::Category::Data => {
-                    if let Err(malformed) =
-                        serde_json::from_slice::<&serde_json::value::RawValue>(&state.data)
-                    {
-                        return Err(StoreError::Deserialization(malformed.to_string()));
+                Err(e) => match serde_json::from_slice::<&serde_json::value::RawValue>(&state.data) {
+                    Ok(_) => return Ok(ItemsLookup::NotArray(e.to_string())),
+                    Err(malformed) => {
+                        let error = if e.is_data() { malformed } else { e };
+                        return Err(StoreError::Deserialization(error.to_string()));
                     }
-                    return Ok(ItemsLookup::NotArray(e.to_string()));
-                }
-                Err(e) => return Err(StoreError::Deserialization(e.to_string())),
+                },
             };
             StateItems::from_items(raw.iter().map(|r| r.get().as_bytes()), state.canonical)
         };

@@ -1983,7 +1983,8 @@ impl Store {
     /// wrote left, and one on a branch an earlier release damaged can be
     /// off. The store saves its checks at each sync, in `state.bin`, so a
     /// list counted before a sync isn't counted again after an open, unless a
-    /// later write left its head unchecked. A value that
+    /// later write left its head unchecked, or the release that saved the
+    /// check reads lists differently. A value that
     /// doesn't materialize as a JSON array has no items to count, and the
     /// stored count is returned. An error reading the log for the count (an
     /// I/O error, or a record of the state's chain that fails its checksum

@@ -53,13 +53,18 @@ impl FieldValues {
                 .iter()
                 .enumerate()
                 .filter_map(|(at, item)| {
-                    let read = |item: &[u8]| -> Option<T> {
-                        let value = at_pointer(std::str::from_utf8(item).ok()?, pointer)?;
-                        serde_json::from_str(value).ok()
+                    let read = |item: &str| -> serde_json::Result<Option<T>> {
+                        at_pointer(item, pointer)?.map(serde_json::from_str).transpose()
                     };
                     // As `json::from_stored` reads a value: a lone surrogate
                     // half in the string, or in a key beside it, is U+FFFD.
-                    let value = read(item).or_else(|| read(&replace_lone_halves(item)?))?;
+                    let value = match read(std::str::from_utf8(item).ok()?) {
+                        Err(error) if error.is_syntax() => {
+                            read(std::str::from_utf8(&replace_lone_halves(item)?).ok()?)
+                        }
+                        read => read,
+                    };
+                    let value = value.ok()??;
                     Some((value, at as u16))
                 })
                 .collect();
@@ -84,25 +89,27 @@ impl FieldValues {
 }
 
 /// The JSON text at `pointer` (RFC 6901) in the JSON text `item`, found
-/// without decoding the values beside it.
-fn at_pointer<'a>(item: &'a str, pointer: &str) -> Option<&'a str> {
+/// without decoding the values beside it. `None` or a data error where the
+/// item has nothing there, and a syntax error only where its text is at fault.
+fn at_pointer<'a>(item: &'a str, pointer: &str) -> serde_json::Result<Option<&'a str>> {
     let mut value = item.trim_start();
     for token in pointer.split('/').skip(1) {
         let token = token.replace("~1", "/").replace("~0", "~");
-        let inner: &RawValue = if value.starts_with('[') {
+        let inner: Option<&RawValue> = if value.starts_with('[') {
             // As serde_json reads an array index: digits, with no leading 0.
             if token.starts_with('+') || (token.starts_with('0') && token.len() > 1) {
-                return None;
+                return Ok(None);
             }
-            let items: Vec<&RawValue> = serde_json::from_str(value).ok()?;
-            *items.get(token.parse::<usize>().ok()?)?
+            let items: Vec<&RawValue> = serde_json::from_str(value)?;
+            token.parse::<usize>().ok().and_then(|at| items.get(at).copied())
         } else {
-            let mut fields: HashMap<String, &RawValue> = serde_json::from_str(value).ok()?;
-            fields.remove(&token)?
+            let mut fields: HashMap<String, &RawValue> = serde_json::from_str(value)?;
+            fields.remove(&token)
         };
+        let Some(inner) = inner else { return Ok(None) };
         value = inner.get();
     }
-    Some(value)
+    Ok(Some(value))
 }
 
 fn ordinal(chunk: usize, at: u16) -> u32 {
@@ -312,7 +319,8 @@ mod tests {
         assert_eq!(value_counts(&strings), [("rare".to_string(), 3), ("x".to_string(), 3 * CHUNK as u32 - 3)]);
     }
 
-    /// `at_pointer` finds what `Value::pointer` finds.
+    /// `at_pointer` finds what `Value::pointer` finds, and where that is
+    /// nothing, gives no syntax error, which would have the item read twice.
     #[test]
     fn a_pointer_finds_what_serde_json_finds() {
         let item = r#" { "a" : {"b/c": [10, {"d~e": "x"}], "": null}, "sA": 1, "dup": 1, "dup": 2, "n": 7 } "#;
@@ -321,7 +329,8 @@ mod tests {
             "", "/", "/a", "/a/", "/a/b~1c", "/a/b~1c/0", "/a/b~1c/1/d~0e", "/a/b~1c/01", "/a/b~1c/+1", "/a/b~1c/2",
             "/a/b~1c/-", "/sA", "/dup", "/n", "/n/x", "/missing", "/a/b/c",
         ] {
-            let got = at_pointer(item, pointer).map(|text| serde_json::from_str::<Value>(text).unwrap());
+            let found = at_pointer(item, pointer).or_else(|error| if error.is_data() { Ok(None) } else { Err(error) });
+            let got = found.unwrap().map(|text| serde_json::from_str::<Value>(text).unwrap());
             assert_eq!(got.as_ref(), value.pointer(pointer), "{pointer:?}");
         }
     }

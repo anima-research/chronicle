@@ -48,7 +48,12 @@ fn parsed(value: Option<Vec<u8>>) -> Value {
 /// What each read of the list gives, from cold caches and from warm ones.
 fn list_reads(store: &Store) -> Vec<(String, Value)> {
     let len = store.get_state_len("s").unwrap().unwrap();
-    let mut reads = vec![("length".to_string(), json!(len))];
+    // The last item can come as it was written, from its own record.
+    let item = |bytes: Option<Vec<u8>>| {
+        let text = String::from_utf8(bytes.unwrap()).unwrap();
+        parsed(Some(text.replace(HIGH, REPLACEMENT).replace(LOW, REPLACEMENT).into_bytes()))
+    };
+    let mut reads = Vec::new();
     let mut read = |name: String, cold: bool, value: &dyn Fn() -> Value| {
         if cold {
             store.clear_state_caches();
@@ -56,6 +61,14 @@ fn list_reads(store: &Store) -> Vec<(String, Value)> {
         reads.push((format!("{name}, cold: {cold}"), value()));
     };
     for cold in [true, false] {
+        read("length".into(), cold, &|| json!(store.get_state_len("s").unwrap()));
+        for i in 0..len {
+            read(format!("item {i}"), cold, &|| item(store.get_state_item("s", i).unwrap()));
+        }
+        read("items by index".into(), cold, &|| {
+            let ordinals: Vec<usize> = (0..len).collect();
+            store.get_state_items_by_ordinal("s", &ordinals).unwrap().into_iter().map(item).collect()
+        });
         read("value".into(), cold, &|| parsed(store.get_state("s").unwrap()));
         read("slice".into(), cold, &|| parsed(store.get_state_slice("s", 0, len).unwrap()));
         read("items".into(), cold, &|| {
@@ -155,6 +168,42 @@ fn the_stores_own_snapshots_take_items_that_hold_a_half() {
         store.compact_state("s").unwrap().unwrap();
     };
     reads_as_replaced(list(2, 10), write, json!(["\u{fffd}", "\u{fffd}", "\u{fffd}", "\u{fffd}", "\u{fffd}"]));
+}
+
+/// The items a list keeps in memory follow a write, so the next read rebuilds
+/// nothing, also where the list or the write holds a half.
+#[test]
+fn a_write_keeps_the_cached_items_of_a_list_with_a_half() {
+    let append = || StateOperation::Append(b"0".to_vec());
+    let edit = || StateOperation::Edit { index: 0, new_value: bytes(r#""~""#, HIGH) };
+    for (list_text, write) in [(r#"["~"]"#, append()), (r#"["a"]"#, edit())] {
+        let dir = TempDir::new().unwrap();
+        let store = create(&dir.path().join("store"), list(1000, 1000));
+        update(&store, StateOperation::Set(bytes(list_text, HIGH)));
+        store.get_state_item("s", 0).unwrap();
+        let rebuilds = store.state_reconstruction_count();
+        update(&store, write);
+        assert_eq!(parsed(store.get_state_item("s", 0).unwrap()), json!("\u{fffd}"), "{list_text}");
+        assert_eq!(store.state_reconstruction_count(), rebuilds, "{list_text}");
+    }
+}
+
+/// As any value that isn't a list; one that isn't JSON is still an error.
+#[test]
+fn a_string_that_holds_a_half_has_no_items() {
+    let dir = TempDir::new().unwrap();
+    let store = create(&dir.path().join("store"), StateStrategy::Snapshot);
+    for half in [HIGH, LOW] {
+        update(&store, StateOperation::Set(bytes(r#""a~b""#, half)));
+        assert_eq!(store.get_state_item("s", 0).unwrap(), None);
+        assert_eq!(store.get_state_items_by_ordinal("s", &[0, 1]).unwrap(), [None, None]);
+        assert!(store.get_state_slice("s", 0, 1).is_err());
+        for malformed in [r#""~" x"#, r#""~\x""#, r#""~"#, r#"["~",]"#] {
+            update(&store, StateOperation::Set(bytes(malformed, half)));
+            assert!(store.get_state_item("s", 0).is_err(), "{malformed}");
+            assert!(store.get_state_items_by_ordinal("s", &[0, 1]).is_err(), "{malformed}");
+        }
+    }
 }
 
 #[test]

@@ -6,7 +6,9 @@
 //! of its own (`"\ud800"`), which serde_json refuses to decode into a string.
 //! One such record in a state's chain would fail every read that replays it,
 //! so whatever decodes stored item or state bytes does it through
-//! [`from_stored`].
+//! [`from_stored`]. A field query, which decodes only the field, uses
+//! [`replace_lone_halves`] itself. Splitting a list into its items' bytes
+//! decodes no string, so that stays on serde_json.
 
 use serde::de::DeserializeOwned;
 

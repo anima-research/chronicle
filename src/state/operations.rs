@@ -485,6 +485,12 @@ mod tests {
         let two = json!({ "a": entry, "\u{fffd}": entry });
         for (start, op, expected) in [
             (list(), StateOperation::Append(half(r#""~""#)), json!(["\u{fffd}", "\u{fffd}"])),
+            (StateOperation::Snapshot(half(r#"["~"]"#)), StateOperation::Append(b"0".to_vec()), json!(["\u{fffd}", 0])),
+            (
+                StateOperation::Delta { old_hash: crate::types::Hash([0; 32]), new_value: half(r#"["~"]"#) },
+                StateOperation::Append(b"0".to_vec()),
+                json!(["\u{fffd}", 0]),
+            ),
             (list(), StateOperation::AppendMany(vec![half(r#""~""#)]), json!(["\u{fffd}", "\u{fffd}"])),
             (list(), StateOperation::DeltaSnapshot(half(r#"["~"]"#)), json!(["\u{fffd}", "\u{fffd}"])),
             (list(), StateOperation::Edit { index: 0, new_value: half(r#"{"~":1}"#) }, json!([{ "\u{fffd}": 1 }])),
