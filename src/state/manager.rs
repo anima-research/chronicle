@@ -9,6 +9,7 @@ use super::tracked::Tracked;
 use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
+use crate::json;
 use crate::records::RecordLog;
 use crate::types::{
     BranchId, StateOperation, StateRegistration, StateStrategy, StateUpdateRecord, TreeOp,
@@ -41,7 +42,7 @@ const COUNT_CHECKS_MAGIC: &[u8; 4] = b"SCC\0";
 /// it counts a value's items (`checked_item_count`). Raise this with any
 /// change to either, so that checks another reading saved are dropped whole
 /// at load.
-const COUNT_CHECK_VERSION: u8 = 1;
+const COUNT_CHECK_VERSION: u8 = 2;
 
 pub(crate) fn is_non_append_change(op: &StateOperation) -> bool {
     matches!(
@@ -686,7 +687,7 @@ impl StateManager {
                 head.has_non_append_since_snapshot = false; // Reset the flag
                 // Update item count from snapshot: array-shaped (AppendLog) states
                 // count elements, map-shaped (Tree) states count entries.
-                head.item_count = match serde_json::from_slice::<serde_json::Value>(data) {
+                head.item_count = match json::from_stored::<serde_json::Value>(data) {
                     Ok(serde_json::Value::Array(arr)) => {
                         counted_from_value = true;
                         arr.len()
@@ -1079,7 +1080,7 @@ impl StateManager {
         content_preserving: bool,
     ) -> Option<Arc<StateItems>> {
         fn reserialize(item: &[u8]) -> Option<Arc<[u8]>> {
-            let value: serde_json::Value = serde_json::from_slice(item).ok()?;
+            let value: serde_json::Value = json::from_stored(item).ok()?;
             serde_json::to_vec(&value).ok().map(Arc::from)
         }
 
@@ -1475,7 +1476,7 @@ impl StateManager {
             _ => return Ok(None),
         };
 
-        let tree: TreeState = serde_json::from_slice(&state.data)
+        let tree: TreeState = json::from_stored(&state.data)
             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
         let tree = Arc::new(tree);
 

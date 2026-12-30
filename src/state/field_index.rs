@@ -11,6 +11,7 @@
 use super::cache::CHUNK;
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
+use crate::json::replace_lone_halves;
 use crate::types::BranchId;
 use parking_lot::Mutex;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
@@ -52,8 +53,14 @@ impl FieldValues {
                 .iter()
                 .enumerate()
                 .filter_map(|(at, item)| {
-                    let value = at_pointer(std::str::from_utf8(item).ok()?, pointer)?;
-                    Some((serde_json::from_str(value).ok()?, at as u16))
+                    let read = |item: &[u8]| -> Option<T> {
+                        let value = at_pointer(std::str::from_utf8(item).ok()?, pointer)?;
+                        serde_json::from_str(value).ok()
+                    };
+                    // As `json::from_stored` reads a value: a lone surrogate
+                    // half in the string, or in a key beside it, is U+FFFD.
+                    let value = read(item).or_else(|| read(&replace_lone_halves(item)?))?;
+                    Some((value, at as u16))
                 })
                 .collect();
             values.sort_by(|a, b| a.partial_cmp(b).expect("no JSON number is NaN"));

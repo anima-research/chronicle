@@ -1,6 +1,7 @@
 //! State operation application.
 
 use crate::error::{Result, StoreError};
+use crate::json;
 use crate::types::{StateOperation, TreeOp, TreeState};
 
 /// Deserialize tree state from bytes, treating empty as a new tree.
@@ -8,7 +9,7 @@ fn deserialize_tree(state: &[u8]) -> Result<TreeState> {
     if state.is_empty() {
         Ok(TreeState::new())
     } else {
-        serde_json::from_slice(state).map_err(|e| StoreError::Deserialization(e.to_string()))
+        json::from_stored(state).map_err(|e| StoreError::Deserialization(e.to_string()))
     }
 }
 
@@ -45,7 +46,7 @@ impl Materialized {
             let arr: Vec<serde_json::Value> = if bytes.is_empty() {
                 Vec::new()
             } else {
-                serde_json::from_slice(bytes)
+                json::from_stored(bytes)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?
             };
             *self = Materialized::Arr(arr);
@@ -113,7 +114,7 @@ pub(crate) fn materialize_operations_tagged(ops: Vec<StateOperation>) -> Result<
                 acc = Materialized::Raw(value);
             }
             StateOperation::Append(item) => {
-                let item_value: serde_json::Value = serde_json::from_slice(&item)
+                let item_value: serde_json::Value = json::from_stored(&item)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                 acc.as_arr()?.push(item_value);
             }
@@ -122,13 +123,13 @@ pub(crate) fn materialize_operations_tagged(ops: Vec<StateOperation>) -> Result<
                 // leaves the value as it was (bytes included) and a bad item
                 // fails the same way its own `Append` would.
                 for item in items {
-                    let item_value: serde_json::Value = serde_json::from_slice(&item)
+                    let item_value: serde_json::Value = json::from_stored(&item)
                         .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                     acc.as_arr()?.push(item_value);
                 }
             }
             StateOperation::DeltaSnapshot(delta_items) => {
-                let delta_arr: Vec<serde_json::Value> = serde_json::from_slice(&delta_items)
+                let delta_arr: Vec<serde_json::Value> = json::from_stored(&delta_items)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                 acc.as_arr()?.extend(delta_arr);
             }
@@ -149,7 +150,7 @@ pub(crate) fn materialize_operations_tagged(ops: Vec<StateOperation>) -> Result<
                         arr.len()
                     )));
                 }
-                let new_item: serde_json::Value = serde_json::from_slice(&new_value)
+                let new_item: serde_json::Value = json::from_stored(&new_value)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                 arr[index] = new_item;
             }
@@ -221,7 +222,7 @@ impl<'de> serde::Deserialize<'de> for TopLevelLen {
 /// well-formed JSON array. A boundary scan only: no `Value` tree is built, so
 /// counting a large snapshot costs a pass over its bytes and no allocation.
 pub(crate) fn json_array_len(data: &[u8]) -> Option<usize> {
-    match serde_json::from_slice::<TopLevelLen>(data) {
+    match json::from_stored::<TopLevelLen>(data) {
         Ok(t) if t.is_array => Some(t.len),
         _ => None,
     }
@@ -232,7 +233,7 @@ pub(crate) fn json_array_len(data: &[u8]) -> Option<usize> {
 /// Same result as the `Value`-based count in `StateManager::record_update`
 /// for every payload this store writes, without building the tree.
 pub(crate) fn snapshot_item_count(data: &[u8]) -> usize {
-    serde_json::from_slice::<TopLevelLen>(data)
+    json::from_stored::<TopLevelLen>(data)
         .map(|t| t.len)
         .unwrap_or(0)
 }
@@ -253,7 +254,7 @@ pub(crate) fn array_len_after(ops: &[StateOperation]) -> Option<usize> {
 /// `base` items (a full snapshot whose length is known without its bytes).
 pub(crate) fn array_len_from(base: usize, ops: &[StateOperation]) -> Option<usize> {
     fn is_json(bytes: &[u8]) -> bool {
-        serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
+        json::from_stored::<serde::de::IgnoredAny>(bytes).is_ok()
     }
 
     let mut len = base;
@@ -310,11 +311,11 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
             let mut arr: Vec<serde_json::Value> = if state.is_empty() {
                 Vec::new()
             } else {
-                serde_json::from_slice(&state)
+                json::from_stored(&state)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?
             };
 
-            let delta_arr: Vec<serde_json::Value> = serde_json::from_slice(&delta_items)
+            let delta_arr: Vec<serde_json::Value> = json::from_stored(&delta_items)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?;
 
             arr.extend(delta_arr);
@@ -333,11 +334,11 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
             let mut arr: Vec<serde_json::Value> = if state.is_empty() {
                 Vec::new()
             } else {
-                serde_json::from_slice(&state)
+                json::from_stored(&state)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?
             };
 
-            let item_value: serde_json::Value = serde_json::from_slice(&item)
+            let item_value: serde_json::Value = json::from_stored(&item)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?;
 
             arr.push(item_value);
@@ -354,12 +355,12 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
             let mut arr: Vec<serde_json::Value> = if state.is_empty() {
                 Vec::new()
             } else {
-                serde_json::from_slice(&state)
+                json::from_stored(&state)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?
             };
 
             for item in items {
-                let item_value: serde_json::Value = serde_json::from_slice(&item)
+                let item_value: serde_json::Value = json::from_stored(&item)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                 arr.push(item_value);
             }
@@ -372,7 +373,7 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
             let mut arr: Vec<serde_json::Value> = if state.is_empty() {
                 Vec::new()
             } else {
-                serde_json::from_slice(&state)
+                json::from_stored(&state)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?
             };
 
@@ -392,7 +393,7 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
             let mut arr: Vec<serde_json::Value> = if state.is_empty() {
                 Vec::new()
             } else {
-                serde_json::from_slice(&state)
+                json::from_stored(&state)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?
             };
 
@@ -404,7 +405,7 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
                 )));
             }
 
-            let new_item: serde_json::Value = serde_json::from_slice(&new_value)
+            let new_item: serde_json::Value = json::from_stored(&new_value)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?;
 
             arr[index] = new_item;
@@ -441,7 +442,7 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
             let mut obj: serde_json::Map<String, serde_json::Value> = if state.is_empty() {
                 serde_json::Map::new()
             } else {
-                serde_json::from_slice(&state)
+                json::from_stored(&state)
                     .map_err(|e| StoreError::Deserialization(e.to_string()))?
             };
 
@@ -455,7 +456,7 @@ pub fn apply_operation(state: Vec<u8>, operation: StateOperation) -> Result<Vec<
             let new_field_state = apply_operation(field_state, *operation)?;
 
             // Parse and set new field value
-            let new_field_value: serde_json::Value = serde_json::from_slice(&new_field_state)
+            let new_field_value: serde_json::Value = json::from_stored(&new_field_state)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?;
 
             obj.insert(name, new_field_value);
@@ -470,6 +471,43 @@ mod tests {
     use super::*;
     use crate::types::TreeEntry;
     use serde_json::json;
+
+    /// Every operation, with a lone surrogate half in all the JSON it reads,
+    /// applied one by one and all at once.
+    #[test]
+    fn a_lone_surrogate_half_reads_as_the_replacement_character_in_every_operation() {
+        let half = |text: &str| text.replace('~', r"\ud800").into_bytes();
+        let entry = TreeEntry { blob_hash: "h".to_string(), size: 1, mode: 420 };
+        let list = || StateOperation::Set(half(r#"["~"]"#));
+        let tree = || StateOperation::Set(half(r#"{"~":{"blob_hash":"h","size":1,"mode":420}}"#));
+        let set = |path: &str| TreeOp::Set { path: path.to_string(), entry: entry.clone() };
+        let one = json!({ "\u{fffd}": entry });
+        let two = json!({ "a": entry, "\u{fffd}": entry });
+        for (start, op, expected) in [
+            (list(), StateOperation::Append(half(r#""~""#)), json!(["\u{fffd}", "\u{fffd}"])),
+            (list(), StateOperation::AppendMany(vec![half(r#""~""#)]), json!(["\u{fffd}", "\u{fffd}"])),
+            (list(), StateOperation::DeltaSnapshot(half(r#"["~"]"#)), json!(["\u{fffd}", "\u{fffd}"])),
+            (list(), StateOperation::Edit { index: 0, new_value: half(r#"{"~":1}"#) }, json!([{ "\u{fffd}": 1 }])),
+            (list(), StateOperation::Redact { start: 1, end: 2 }, json!(["\u{fffd}"])),
+            (tree(), StateOperation::TreeSet { path: "a".to_string(), entry: entry.clone() }, two.clone()),
+            (tree(), StateOperation::TreeRemove { path: "a".to_string() }, one),
+            (tree(), StateOperation::TreeBatch { ops: vec![set("a")] }, two.clone()),
+            (tree(), StateOperation::TreeDeltaSnapshot(vec![set("a")]), two),
+            (
+                StateOperation::Set(half(r#"{"~":0}"#)),
+                StateOperation::Field { name: "f".to_string(), operation: Box::new(StateOperation::Set(half(r#""~""#))) },
+                json!({ "\u{fffd}": 0, "f": "\u{fffd}" }),
+            ),
+        ] {
+            let what = format!("{op:?}");
+            let value = |bytes: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+            let ops = [start, op];
+            let folded = ops.iter().cloned().try_fold(Vec::new(), apply_operation).unwrap();
+            assert_eq!(value(folded), expected, "{what}, alone");
+            assert_eq!(value(materialize_operations(ops.to_vec()).unwrap()), expected, "{what}, at once");
+        }
+        assert_eq!(snapshot_item_count(&half(r#"{"~":1,"a":2}"#)), 2);
+    }
 
     #[test]
     fn test_set() {
