@@ -95,10 +95,24 @@ test('Zero is a number like any other', () => {
   assert.deepEqual(store.query({ limit: 0 }), []);
   assert.deepEqual(store.query({ limit: -0 }), []);
   assert.deepEqual(json(store.getStateSlice('log', 0, 0)), []);
+  assert.deepEqual(json(store.getStateTail('log', 0)), []);
   assert.deepEqual(store.queryStateIndexRange('log', '/n', { limit: 0 }), []);
+  assert.deepEqual(store.queryStateIndexEq('log', '/s', 'a', { limit: 0 }), []);
+  assert.deepEqual(store.getStateItemJson('log', -0), items[0]);
 });
 
 test('A query whose sequences are reversed finds nothing', () => {
   assert.deepEqual(store.query({ fromSequence: 5, toSequence: 2 }), []);
   assert.deepEqual(store.query({ fromSequence: 5, toSequence: 2, reverse: true }), []);
+});
+
+// Last, because it adds records.
+test('A redaction whose end is past the last item redacts to the end', () => {
+  for (const [i, end] of [6, Number.MAX_SAFE_INTEGER, 1e300].entries()) {
+    const id = `redacted-${i}`;
+    store.registerState({ id, strategy: 'append_log' });
+    for (const item of items) store.appendToStateJson(id, item);
+    store.redactStateItems(id, 2, end);
+    assert.deepEqual(store.getStateJson(id), items.slice(0, 2));
+  }
 });

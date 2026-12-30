@@ -101,7 +101,9 @@ fn as_js_error(env: Env, error: napi::Error<ErrorCode>) -> napi::Error {
 /// such as -1, 1.5, `NaN` or `Infinity`, the call throws `InvalidOperation`
 /// naming the argument, and does nothing. A limit or count can be larger than
 /// what there is to return, which then all comes back, so a large one such as
-/// `Number.MAX_SAFE_INTEGER` means "all".
+/// `Number.MAX_SAFE_INTEGER` means "all". `getStateItemJson` and
+/// `getStateItemsJson` throw it too for an index that isn't whole, but answer
+/// `null` for a negative one.
 #[napi]
 pub struct JsStore {
     /// The open store, shared by the root handle and every view made from
