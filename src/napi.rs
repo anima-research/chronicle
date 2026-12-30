@@ -29,6 +29,37 @@ fn coded(code: ErrorCode, reason: impl ToString) -> napi::Error<ErrorCode> {
     napi::Error::new(code, reason)
 }
 
+fn not_a(wanted: &str, name: &str, value: f64) -> napi::Error<ErrorCode> {
+    // Rust writes `Infinity` as `inf`.
+    let value = value.to_string().replace("inf", "Infinity");
+    coded(ErrorCode::InvalidOperation, format!("Invalid {name}: {value} is not {wanted}"))
+}
+
+// These numbers arrive as `f64`, JavaScript's own number: napi's integer
+// conversions wrap or truncate a number that doesn't fit, before the method
+// can see it. A whole number past the target type becomes that type's largest
+// value, so a huge limit means "all".
+fn whole(name: &str, value: f64) -> Result<u64> {
+    if value >= 0.0 && value.fract() == 0.0 {
+        Ok(value as u64)
+    } else {
+        Err(not_a("a whole number of zero or more", name, value))
+    }
+}
+
+fn count(name: &str, value: f64) -> Result<usize> {
+    whole(name, value).map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+// An item's index in a read of single items, where a negative one is out of
+// range, as an index past the end is, and not an error.
+fn ordinal(name: &str, value: f64) -> Result<Option<usize>> {
+    if value.fract() != 0.0 {
+        return Err(not_a("a whole number", name, value));
+    }
+    if value < 0.0 { Ok(None) } else { count(name, value).map(Some) }
+}
+
 // napi's deferred promises, and a method returning napi's own `Result`, take
 // only napi's `Error`, whose status napi would give as `error.code`. One made
 // from a JavaScript error is thrown, or rejected, as that error, so building
@@ -63,6 +94,16 @@ fn as_js_error(env: Env, error: napi::Error<ErrorCode>) -> napi::Error {
 /// state's entries by path, not in the order they were set. An object stored
 /// by an earlier version keeps the order it was stored in, which for the
 /// JSON-writing methods was sorted.
+///
+/// In `query`, `getStateSlice`, `getStateTail`, `redactStateItems`,
+/// `queryStateIndexRange` and `queryStateIndexEq`, each limit, offset, count,
+/// index and sequence is a whole number of zero or more. For any other number,
+/// such as -1, 1.5, `NaN` or `Infinity`, the call throws `InvalidOperation`
+/// naming the argument, and does nothing. A limit or count can be larger than
+/// what there is to return, which then all comes back, so a large one such as
+/// `Number.MAX_SAFE_INTEGER` means "all". `getStateItemJson` and
+/// `getStateItemsJson` throw it too for an index that isn't whole, but answer
+/// `null` for a negative one.
 #[napi]
 pub struct JsStore {
     /// The open store, shared by the root handle and every view made from
@@ -389,10 +430,10 @@ pub struct JsRecordOptions {
 #[napi(object)]
 pub struct JsQueryFilter {
     pub types: Option<Vec<String>>,
-    pub from_sequence: Option<i64>,
-    pub to_sequence: Option<i64>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
+    pub from_sequence: Option<f64>,
+    pub to_sequence: Option<f64>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
     /// If true, return records in descending sequence order (newest first).
     pub reverse: Option<bool>,
 }
@@ -404,8 +445,8 @@ pub struct JsQueryFilter {
 pub struct JsIndexRangeQuery {
     pub gte: Option<f64>,
     pub lte: Option<f64>,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
     /// If true, return ordinals in descending value order.
     pub reverse: Option<bool>,
 }
@@ -413,8 +454,8 @@ pub struct JsIndexRangeQuery {
 /// Options for an equality query against a registered state field index.
 #[napi(object)]
 pub struct JsIndexEqQuery {
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
+    pub limit: Option<f64>,
+    pub offset: Option<f64>,
 }
 
 /// A distinct string field-index value and how many ordinals carry it.
@@ -1610,13 +1651,14 @@ impl JsStore {
         Ok(record.into())
     }
 
-    /// Redact items from an AppendLog state.
+    /// Redact items from an AppendLog state: those from index `start` up to,
+    /// not including, `end`. An `end` past the last item redacts to the end.
     #[napi]
     pub fn redact_state_items(
         &self,
         state_id: String,
-        start: i64,
-        end: i64,
+        start: f64,
+        end: f64,
     ) -> Result<JsRecord> {
         let (store, branch) = self.target()?;
         let record = store
@@ -1624,8 +1666,8 @@ impl JsStore {
                 branch,
                 &state_id,
                 StateOperation::Redact {
-                    start: start as usize,
-                    end: end as usize,
+                    start: count("start", start)?,
+                    end: count("end", end)?,
                 },
             )
             .map_err(to_napi_error)?;
@@ -1671,12 +1713,12 @@ impl JsStore {
     pub fn get_state_slice(
         &self,
         state_id: String,
-        offset: i64,
-        limit: i64,
+        offset: f64,
+        limit: f64,
     ) -> Result<Option<Buffer>> {
         let (store, branch) = self.target()?;
         let slice = store
-            .get_state_slice_on(branch, &state_id, offset as usize, limit as usize)
+            .get_state_slice_on(branch, &state_id, count("offset", offset)?, count("limit", limit)?)
             .map_err(to_napi_error)?;
         Ok(slice.map(Buffer::from))
     }
@@ -1687,7 +1729,8 @@ impl JsStore {
     /// which materializes and converts the entire state on every call. Use
     /// this for point lookups in large states. Returns `null` if the state
     /// doesn't exist, the index is negative or out of range, or the state's
-    /// value isn't an array. Throws the deserialization error if the state's
+    /// value isn't an array. Throws `InvalidOperation` if the index isn't a
+    /// whole number, and the deserialization error if the state's
     /// bytes aren't one JSON value (no bytes at all read as an empty list),
     /// except the last item served from the head record alone, which reads
     /// no earlier item: an `appendToState`'s, or a batch's last item where
@@ -1701,14 +1744,14 @@ impl JsStore {
     pub fn get_state_item_json(
         &self,
         state_id: String,
-        index: i64,
+        index: f64,
     ) -> Result<Option<serde_json::Value>> {
-        if index < 0 {
+        let Some(index) = ordinal("index", index)? else {
             return Ok(None);
-        }
+        };
         let (store, branch) = self.target()?;
         let item = store
-            .get_state_item_on(branch, &state_id, index as usize)
+            .get_state_item_on(branch, &state_id, index)
             .map_err(to_napi_error)?;
         match item {
             Some(bytes) => {
@@ -1729,7 +1772,8 @@ impl JsStore {
     /// the stored count and this from the value. Throws, as `getStateItemJson` does, if
     /// the state's bytes aren't one JSON value (no bytes at all read as an
     /// empty list), except the last item served from the head record alone,
-    /// which reads no earlier item. Indices may repeat and come in any order.
+    /// which reads no earlier item, or if an index isn't a whole number.
+    /// Indices may repeat and come in any order.
     ///
     /// Every entry comes from the same version of the state, and a cold
     /// state is materialized at most once for the whole call, not once per
@@ -1739,11 +1783,15 @@ impl JsStore {
     pub fn get_state_items_json(
         &self,
         state_id: String,
-        ordinals: Vec<i64>,
+        ordinals: Vec<f64>,
     ) -> Result<Vec<Option<serde_json::Value>>> {
         // A negative index answers null without a read, as getStateItemJson's
         // does; only the others go to the store.
-        let asked: Vec<Option<usize>> = ordinals.iter().map(|&i| usize::try_from(i).ok()).collect();
+        let asked: Vec<Option<usize>> = ordinals
+            .iter()
+            .enumerate()
+            .map(|(at, &i)| ordinal(&format!("ordinals[{at}]"), i))
+            .collect::<Result<_>>()?;
         let wanted: Vec<usize> = asked.iter().flatten().copied().collect();
         if wanted.is_empty() {
             return Ok(vec![None; ordinals.len()]);
@@ -1772,10 +1820,11 @@ impl JsStore {
 
     /// Get the last N items from an AppendLog state.
     #[napi]
-    pub fn get_state_tail(&self, state_id: String, count: i64) -> Result<Option<Buffer>> {
+    pub fn get_state_tail(&self, state_id: String, count: f64) -> Result<Option<Buffer>> {
         let (store, branch) = self.target()?;
+        let count = self::count("count", count)?;
         let tail = store
-            .get_state_tail_on(branch, &state_id, count as usize)
+            .get_state_tail_on(branch, &state_id, count)
             .map_err(to_napi_error)?;
         Ok(tail.map(Buffer::from))
     }
@@ -1915,18 +1964,20 @@ impl JsStore {
     /// Uses efficient BTreeMap-based range queries for O(log n + k) performance.
     /// - `from_sequence`: Start sequence (inclusive)
     /// - `to_sequence`: End sequence (inclusive)
-    /// - `limit`: Maximum records to return
+    /// - `limit`: Maximum records to return (default: 10,000)
     /// - `offset`: Skip first N records (note: offset is less efficient than sequence-based pagination)
     /// - `reverse`: Return records in descending sequence order (newest first)
     /// - `types`: Filter by record types
+    ///
+    /// Returns `[]` if `from_sequence` is past `to_sequence`.
     #[napi]
     pub fn query(&self, filter: JsQueryFilter) -> Result<Vec<JsRecord>> {
         let (store, branch) = self.target()?;
-        let from_seq = filter.from_sequence.map(|s| Sequence(s as u64));
-        let to_seq = filter.to_sequence.map(|s| Sequence(s as u64));
-        // Default limit to 10,000 to avoid capacity overflow panics
-        let limit = filter.limit.map(|l| l as usize).unwrap_or(10_000);
-        let offset = filter.offset.map(|o| o as usize).unwrap_or(0);
+        let sequence = |name, n: Option<f64>| n.map(|n| whole(name, n).map(Sequence)).transpose();
+        let from_seq = sequence("fromSequence", filter.from_sequence)?;
+        let to_seq = sequence("toSequence", filter.to_sequence)?;
+        let limit = filter.limit.map_or(Ok(10_000), |l| count("limit", l))?;
+        let offset = filter.offset.map_or(Ok(0), |o| count("offset", o))?;
         let reverse = filter.reverse.unwrap_or(false);
         let types = filter.types;
 
@@ -2527,8 +2578,8 @@ impl JsStore {
                 &field,
                 opts.gte,
                 opts.lte,
-                opts.limit.map(|l| l as usize),
-                opts.offset.map(|o| o as usize),
+                opts.limit.map(|l| count("limit", l)).transpose()?,
+                opts.offset.map(|o| count("offset", o)).transpose()?,
                 opts.reverse.unwrap_or(false),
             )
             .map_err(to_napi_error)
@@ -2553,8 +2604,8 @@ impl JsStore {
                 &state_id,
                 &field,
                 &value,
-                opts.limit.map(|l| l as usize),
-                opts.offset.map(|o| o as usize),
+                opts.limit.map(|l| count("limit", l)).transpose()?,
+                opts.offset.map(|o| count("offset", o)).transpose()?,
             )
             .map_err(to_napi_error)
     }
