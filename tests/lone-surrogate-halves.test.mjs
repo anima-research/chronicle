@@ -58,3 +58,27 @@ for (const [name, half] of [['high', '\ud800'], ['low', '\udc00']]) {
     }
   });
 }
+
+// napi-rs reads each key as a Rust string, U+FFFD for the half, and then finds
+// no property of that name. The README says so: change it if this changes.
+test('The JSON setters drop a key that holds a lone half; a read of a raw write keeps it as U+FFFD', () => {
+  const store = JsStore.openOrCreate({ path: join(dir, 'keys') });
+  try {
+    store.registerState({ id: 'value', strategy: 'snapshot' });
+    store.registerState({ id: 'items', strategy: 'append_log' });
+    for (const half of ['\ud800', '\udc00']) {
+      const value = { [`k${half}`]: 1, plain: { [half]: 2, kept: 3 } };
+      const dropped = { plain: { kept: 3 } };
+      store.setStateJson('value', value);
+      assert.deepEqual(parsed(store.getState('value')), dropped);
+      const first = store.getStateLen('items');
+      store.appendToStateJson('items', value);
+      store.appendManyToStateJson('items', [value]);
+      store.appendToState('items', bytes(value));
+      const kept = { 'k\ufffd': 1, plain: { '\ufffd': 2, kept: 3 } };
+      assert.deepEqual(store.getStateJson('items').slice(first ?? 0), [dropped, dropped, kept]);
+    }
+  } finally {
+    store.close();
+  }
+});
