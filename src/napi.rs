@@ -2,6 +2,7 @@
 
 use crate::{
     error::{ErrorCode, StoreError},
+    json,
     state::StateSelection,
     subscriptions::{
         DropReason, RecordSummary, StoreEvent, SubscriptionConfig, SubscriptionFilter,
@@ -1383,7 +1384,7 @@ impl JsStore {
         let state = store.get_state_on(branch, &state_id).map_err(to_napi_error)?;
         match state {
             Some(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                let value: serde_json::Value = json::from_stored(&bytes)
                     .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
                 Ok(Some(value))
             }
@@ -1712,7 +1713,7 @@ impl JsStore {
             .map_err(to_napi_error)?;
         match item {
             Some(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                let value: serde_json::Value = json::from_stored(&bytes)
                     .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
                 Ok(Some(value))
             }
@@ -1762,7 +1763,7 @@ impl JsStore {
                     None => None,
                 };
                 item.map(|bytes| {
-                    serde_json::from_slice(&bytes)
+                    json::from_stored(&bytes)
                         .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))
                 })
                 .transpose()
@@ -2030,7 +2031,7 @@ impl JsStore {
             .map_err(to_napi_error)?;
         match state {
             Some(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                let value: serde_json::Value = json::from_stored(&bytes)
                     .map_err(|e| coded(ErrorCode::Deserialization, e.to_string()))?;
                 Ok(Some(value))
             }

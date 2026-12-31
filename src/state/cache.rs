@@ -333,7 +333,7 @@ impl StateItems {
             let mut unchanged = true;
             let mut items = Vec::with_capacity(chunk.items.len());
             for item in &chunk.items {
-                let value: serde_json::Value = serde_json::from_slice(item).ok()?;
+                let value: serde_json::Value = crate::json::from_stored(item).ok()?;
                 let bytes = serde_json::to_vec(&value).ok()?;
                 if bytes.as_slice() == &**item {
                     items.push(Arc::clone(item));

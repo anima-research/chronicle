@@ -9,6 +9,7 @@ use super::tracked::Tracked;
 use super::field_index::{self, ChunkValues, FieldIndexKind, FieldIndexes};
 use crate::atomic_file::Checkpoint;
 use crate::error::{Result, StoreError};
+use crate::json;
 use crate::records::RecordLog;
 use crate::types::{
     BranchId, StateOperation, StateRegistration, StateStrategy, StateUpdateRecord, TreeOp,
@@ -41,7 +42,7 @@ const COUNT_CHECKS_MAGIC: &[u8; 4] = b"SCC\0";
 /// it counts a value's items (`checked_item_count`). Raise this with any
 /// change to either, so that checks another reading saved are dropped whole
 /// at load.
-const COUNT_CHECK_VERSION: u8 = 1;
+const COUNT_CHECK_VERSION: u8 = 2;
 
 pub(crate) fn is_non_append_change(op: &StateOperation) -> bool {
     matches!(
@@ -686,7 +687,7 @@ impl StateManager {
                 head.has_non_append_since_snapshot = false; // Reset the flag
                 // Update item count from snapshot: array-shaped (AppendLog) states
                 // count elements, map-shaped (Tree) states count entries.
-                head.item_count = match serde_json::from_slice::<serde_json::Value>(data) {
+                head.item_count = match json::from_stored::<serde_json::Value>(data) {
                     Ok(serde_json::Value::Array(arr)) => {
                         counted_from_value = true;
                         arr.len()
@@ -988,6 +989,9 @@ impl StateManager {
     /// reconstructs state by traversing the chain from disk — unless another
     /// branch already holds the value for the same chain head, in which case
     /// that value is shared.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .get_state_shared(branch_id, state_id)?
@@ -1079,7 +1083,7 @@ impl StateManager {
         content_preserving: bool,
     ) -> Option<Arc<StateItems>> {
         fn reserialize(item: &[u8]) -> Option<Arc<[u8]>> {
-            let value: serde_json::Value = serde_json::from_slice(item).ok()?;
+            let value: serde_json::Value = json::from_stored(item).ok()?;
             serde_json::to_vec(&value).ok().map(Arc::from)
         }
 
@@ -1146,6 +1150,9 @@ impl StateManager {
     /// where its bytes hold one JSON value; bytes that don't (`{`, `123abc`)
     /// are a `Deserialization` error from every lookup, except the last item
     /// served from the head record alone, which reads no earlier item.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state_items(
         &self,
         branch_id: BranchId,
@@ -1210,12 +1217,18 @@ impl StateManager {
                 // that start like one (`{`, `123abc`) are a data error too.
                 // Only bytes that hold one JSON value are a value that isn't
                 // an array; the rest are malformed, which is an error.
-                Err(e) if e.classify() == serde_json::error::Category::Data => {
+                Err(e) if e.is_data() => {
                     if let Err(malformed) =
                         serde_json::from_slice::<&serde_json::value::RawValue>(&state.data)
                     {
                         return Err(StoreError::Deserialization(malformed.to_string()));
                     }
+                    return Ok(ItemsLookup::NotArray(e.to_string()));
+                }
+                // A string it decodes first, so one that escapes a lone
+                // surrogate half is a syntax error instead. Any other syntax
+                // error stands, a number out of range (`1e400`) among them.
+                Err(e) if json::from_stored::<String>(&state.data).is_ok() => {
                     return Ok(ItemsLookup::NotArray(e.to_string()));
                 }
                 Err(e) => return Err(StoreError::Deserialization(e.to_string())),
@@ -1292,6 +1305,9 @@ impl StateManager {
     /// `Deserialization` error, as from `get_state_items`,
     /// except the last item served from the head record alone, which reads
     /// no earlier item.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state_item(
         &self,
         branch_id: BranchId,
@@ -1363,6 +1379,9 @@ impl StateManager {
     /// serde_json's own spelling; an item written in another comes back as
     /// written from the head record and re-serialized from the rest, as
     /// there.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state_items_by_ordinal(
         &self,
         branch_id: BranchId,
@@ -1475,7 +1494,7 @@ impl StateManager {
             _ => return Ok(None),
         };
 
-        let tree: TreeState = serde_json::from_slice(&state.data)
+        let tree: TreeState = json::from_stored(&state.data)
             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
         let tree = Arc::new(tree);
 

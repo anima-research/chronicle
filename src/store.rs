@@ -3,6 +3,7 @@
 use crate::blobs::BlobStorage;
 use crate::branches::BranchManager;
 use crate::error::{Result, StoreError};
+use crate::json;
 use crate::records::{RecordIndex, RecordLog, RecoveryReport};
 use crate::state::{ItemCount, StateManager, StateSelection};
 use crate::subscriptions::{SubscriptionConfig, SubscriptionHandle, SubscriptionId, SubscriptionManager};
@@ -1689,6 +1690,11 @@ impl Store {
     }
 
     /// Get the current value of a state.
+    ///
+    /// The bytes can hold an escaped lone surrogate half (`"\ud800"`) as a raw
+    /// write gave it. serde_json refuses to decode one into a `String` or a
+    /// `Value`, so a caller that decodes the bytes with it has to replace the
+    /// escape first; the store's own reads take it as U+FFFD (`"\ufffd"`).
     pub fn get_state(&self, state_id: &str) -> Result<Option<Vec<u8>>> {
         self.get_state_on(self.branches.current_id(), state_id)
     }
@@ -1708,6 +1714,9 @@ impl Store {
     /// 4. Applying them in forward order
     ///
     /// Returns None if the state didn't exist at that sequence.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_at(&self, state_id: &str, at_sequence: Sequence) -> Result<Option<Vec<u8>>> {
         self.get_state_at_on(self.branches.current_id(), state_id, at_sequence)
     }
@@ -1941,11 +1950,11 @@ impl Store {
                 if state.is_empty() {
                     0
                 } else if is_tree {
-                    serde_json::from_slice::<TreeState>(&state)
+                    json::from_stored::<TreeState>(&state)
                         .map(|t| t.len())
                         .unwrap_or(0)
                 } else {
-                    serde_json::from_slice::<Vec<serde_json::Value>>(&state)
+                    json::from_stored::<Vec<serde_json::Value>>(&state)
                         .map(|arr| arr.len())
                         .unwrap_or(0)
                 }
@@ -1982,7 +1991,8 @@ impl Store {
     /// wrote left, and one on a branch an earlier release damaged can be
     /// off. The store saves its checks at each sync, in `state.bin`, so a
     /// list counted before a sync isn't counted again after an open, unless a
-    /// later write left its head unchecked. A value that
+    /// later write left its head unchecked, or the release that saved the
+    /// check reads lists differently. A value that
     /// doesn't materialize as a JSON array has no items to count, and the
     /// stored count is returned. An error reading the log for the count (an
     /// I/O error, or a record of the state's chain that fails its checksum
@@ -2054,6 +2064,9 @@ impl Store {
     /// - `limit`: Maximum number of items to return
     ///
     /// Returns the items as a JSON array.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_slice(
         &self,
         state_id: &str,
@@ -2087,6 +2100,9 @@ impl Store {
     /// JSON bytes, without copying them: the returned value is the cached
     /// one, shared with every other reader and with any other branch whose
     /// chain head for this state is at the same log offset.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn state_items_on(
         &self,
         branch_id: BranchId,
@@ -2109,6 +2125,9 @@ impl Store {
     /// AppendLog whose count the store hasn't checked, the read counts the
     /// state's items first, reading its whole value once, and returns that
     /// count's error reading the log (see `StateManager::get_state_item`).
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_item(&self, state_id: &str, index: usize) -> Result<Option<Vec<u8>>> {
         self.get_state_item_on(self.branches.current_id(), state_id, index)
     }
@@ -2140,6 +2159,9 @@ impl Store {
     /// this from the value. Ordinals may repeat and come in any order. All of them are answered from one version of the state, read at
     /// most once, and an empty request reads nothing (see
     /// `StateManager::get_state_items_by_ordinal`).
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_items_by_ordinal(
         &self,
         state_id: &str,
@@ -2194,7 +2216,7 @@ impl Store {
         let mut items_collected: Vec<serde_json::Value> = Vec::new();
         let mut walk = crate::state::ChainWalk::new(&self.log, head.head_offset, None);
         let take_last = |items_collected: &mut Vec<serde_json::Value>, data: &[u8]| -> Result<()> {
-            let arr: Vec<serde_json::Value> = serde_json::from_slice(data)
+            let arr: Vec<serde_json::Value> = json::from_stored(data)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?;
             let need = count - items_collected.len();
             let start = arr.len().saturating_sub(need);
@@ -2209,7 +2231,7 @@ impl Store {
             };
             match &op {
                 StateOperation::Append(item) => {
-                    let value: serde_json::Value = serde_json::from_slice(item)
+                    let value: serde_json::Value = json::from_stored(item)
                         .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                     items_collected.push(value);
                 }
@@ -2220,7 +2242,7 @@ impl Store {
                         if items_collected.len() >= count {
                             break;
                         }
-                        let value: serde_json::Value = serde_json::from_slice(item)
+                        let value: serde_json::Value = json::from_stored(item)
                             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                         items_collected.push(value);
                     }
@@ -2244,7 +2266,7 @@ impl Store {
             if state.is_empty() {
                 return Ok(Some(serde_json::to_vec(&Vec::<serde_json::Value>::new())?));
             }
-            let arr: Vec<serde_json::Value> = serde_json::from_slice(&state)
+            let arr: Vec<serde_json::Value> = json::from_stored(&state)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?;
             let start = arr.len().saturating_sub(count);
             return Ok(Some(serde_json::to_vec(&arr[start..])?));
@@ -2553,7 +2575,7 @@ impl Store {
 
             match &update.operation {
                 StateOperation::Append(item) => {
-                    let value: serde_json::Value = serde_json::from_slice(item)
+                    let value: serde_json::Value = json::from_stored(item)
                         .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                     appended_items.push(value);
                 }
@@ -2561,7 +2583,7 @@ impl Store {
                     // Newest first, like the walk: the reverse below puts
                     // the batch back in its own order.
                     for item in items.iter().rev() {
-                        let value: serde_json::Value = serde_json::from_slice(item)
+                        let value: serde_json::Value = json::from_stored(item)
                             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                         appended_items.push(value);
                     }
@@ -2949,12 +2971,12 @@ impl Store {
         let to_state = self.get_state_at_on(branch_id, state_id, to_seq)?;
 
         let from_tree: TreeState = match from_state {
-            Some(s) if !s.is_empty() => serde_json::from_slice(&s)
+            Some(s) if !s.is_empty() => json::from_stored(&s)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?,
             _ => TreeState::new(),
         };
         let to_tree: TreeState = match to_state {
-            Some(s) if !s.is_empty() => serde_json::from_slice(&s)
+            Some(s) if !s.is_empty() => json::from_stored(&s)
                 .map_err(|e| StoreError::Deserialization(e.to_string()))?,
             _ => TreeState::new(),
         };
@@ -3728,7 +3750,7 @@ impl Store {
                     if total_bytes > config.max_snapshot_bytes {
                         // Try to parse as JSON array to provide partial data
                         if let Ok(serde_json::Value::Array(arr)) =
-                            serde_json::from_slice::<serde_json::Value>(&state_data)
+                            json::from_stored::<serde_json::Value>(&state_data)
                         {
                             let total_len = arr.len();
                             // Send tail of the array that fits
@@ -3757,7 +3779,7 @@ impl Store {
                         }
                     } else {
                         let json_data: serde_json::Value =
-                            serde_json::from_slice(&state_data).unwrap_or(serde_json::Value::Null);
+                            json::from_stored(&state_data).unwrap_or(serde_json::Value::Null);
                         (json_data, false, None, None)
                     };
 
@@ -4242,24 +4264,24 @@ impl StateItemIterator {
         for op in ops {
             match op {
                 StateOperation::Append(item) => {
-                    let value: serde_json::Value = serde_json::from_slice(&item)
+                    let value: serde_json::Value = json::from_stored(&item)
                         .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                     self.items_buffer.push(value);
                 }
                 StateOperation::AppendMany(items) => {
                     for item in items {
-                        let value: serde_json::Value = serde_json::from_slice(&item)
+                        let value: serde_json::Value = json::from_stored(&item)
                             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                         self.items_buffer.push(value);
                     }
                 }
                 StateOperation::Snapshot(data) | StateOperation::DeltaSnapshot(data) => {
-                    let arr: Vec<serde_json::Value> = serde_json::from_slice(&data)
+                    let arr: Vec<serde_json::Value> = json::from_stored(&data)
                         .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                     self.items_buffer.extend(arr);
                 }
                 StateOperation::Set(data) | StateOperation::Delta { new_value: data, .. } => {
-                    let arr: Vec<serde_json::Value> = serde_json::from_slice(&data)
+                    let arr: Vec<serde_json::Value> = json::from_stored(&data)
                         .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                     self.items_buffer = arr;
                 }
@@ -4272,7 +4294,7 @@ impl StateItemIterator {
                 }
                 StateOperation::Edit { index, new_value } => {
                     if index < self.items_buffer.len() {
-                        let value: serde_json::Value = serde_json::from_slice(&new_value)
+                        let value: serde_json::Value = json::from_stored(&new_value)
                             .map_err(|e| StoreError::Deserialization(e.to_string()))?;
                         self.items_buffer[index] = value;
                     }
