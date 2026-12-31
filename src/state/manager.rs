@@ -989,6 +989,9 @@ impl StateManager {
     /// reconstructs state by traversing the chain from disk — unless another
     /// branch already holds the value for the same chain head, in which case
     /// that value is shared.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state(&self, branch_id: BranchId, state_id: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
             .get_state_shared(branch_id, state_id)?
@@ -1147,6 +1150,9 @@ impl StateManager {
     /// where its bytes hold one JSON value; bytes that don't (`{`, `123abc`)
     /// are a `Deserialization` error from every lookup, except the last item
     /// served from the head record alone, which reads no earlier item.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state_items(
         &self,
         branch_id: BranchId,
@@ -1299,6 +1305,9 @@ impl StateManager {
     /// `Deserialization` error, as from `get_state_items`,
     /// except the last item served from the head record alone, which reads
     /// no earlier item.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state_item(
         &self,
         branch_id: BranchId,
@@ -1370,6 +1379,9 @@ impl StateManager {
     /// serde_json's own spelling; an item written in another comes back as
     /// written from the head record and re-serialized from the rest, as
     /// there.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`crate::Store::get_state`].
     pub fn get_state_items_by_ordinal(
         &self,
         branch_id: BranchId,

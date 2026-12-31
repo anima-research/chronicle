@@ -1690,6 +1690,11 @@ impl Store {
     }
 
     /// Get the current value of a state.
+    ///
+    /// The bytes can hold an escaped lone surrogate half (`"\ud800"`) as a raw
+    /// write gave it. serde_json refuses to decode one into a `String` or a
+    /// `Value`, so a caller that decodes the bytes with it has to replace the
+    /// escape first; the store's own reads take it as U+FFFD (`"\ufffd"`).
     pub fn get_state(&self, state_id: &str) -> Result<Option<Vec<u8>>> {
         self.get_state_on(self.branches.current_id(), state_id)
     }
@@ -1709,6 +1714,9 @@ impl Store {
     /// 4. Applying them in forward order
     ///
     /// Returns None if the state didn't exist at that sequence.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_at(&self, state_id: &str, at_sequence: Sequence) -> Result<Option<Vec<u8>>> {
         self.get_state_at_on(self.branches.current_id(), state_id, at_sequence)
     }
@@ -2056,6 +2064,9 @@ impl Store {
     /// - `limit`: Maximum number of items to return
     ///
     /// Returns the items as a JSON array.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_slice(
         &self,
         state_id: &str,
@@ -2089,6 +2100,9 @@ impl Store {
     /// JSON bytes, without copying them: the returned value is the cached
     /// one, shared with every other reader and with any other branch whose
     /// chain head for this state is at the same log offset.
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn state_items_on(
         &self,
         branch_id: BranchId,
@@ -2111,6 +2125,9 @@ impl Store {
     /// AppendLog whose count the store hasn't checked, the read counts the
     /// state's items first, reading its whole value once, and returns that
     /// count's error reading the log (see `StateManager::get_state_item`).
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_item(&self, state_id: &str, index: usize) -> Result<Option<Vec<u8>>> {
         self.get_state_item_on(self.branches.current_id(), state_id, index)
     }
@@ -2142,6 +2159,9 @@ impl Store {
     /// this from the value. Ordinals may repeat and come in any order. All of them are answered from one version of the state, read at
     /// most once, and an empty request reads nothing (see
     /// `StateManager::get_state_items_by_ordinal`).
+    ///
+    /// The bytes can hold an escaped lone surrogate half, which serde_json
+    /// refuses to decode: see [`Store::get_state`].
     pub fn get_state_items_by_ordinal(
         &self,
         state_id: &str,
