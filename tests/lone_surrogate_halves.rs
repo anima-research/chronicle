@@ -188,7 +188,8 @@ fn a_write_keeps_the_cached_items_of_a_list_with_a_half() {
     }
 }
 
-/// As any value that isn't a list; one that isn't JSON is still an error.
+/// As any value that isn't a list; one that isn't JSON is still an error, and
+/// so is a number out of range.
 #[test]
 fn a_string_that_holds_a_half_has_no_items() {
     let dir = TempDir::new().unwrap();
@@ -198,7 +199,7 @@ fn a_string_that_holds_a_half_has_no_items() {
         assert_eq!(store.get_state_item("s", 0).unwrap(), None);
         assert_eq!(store.get_state_items_by_ordinal("s", &[0, 1]).unwrap(), [None, None]);
         assert!(store.get_state_slice("s", 0, 1).is_err());
-        for malformed in [r#""~" x"#, r#""~\x""#, r#""~"#, r#"["~",]"#] {
+        for malformed in [r#""~" x"#, r#""~\x""#, r#""~"#, r#"["~",]"#, "1e400"] {
             update(&store, StateOperation::Set(bytes(malformed, half)));
             assert!(store.get_state_item("s", 0).is_err(), "{malformed}");
             assert!(store.get_state_items_by_ordinal("s", &[0, 1]).is_err(), "{malformed}");
